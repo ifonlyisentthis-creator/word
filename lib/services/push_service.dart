@@ -8,17 +8,18 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 class PushService {
   PushService({
-    required SupabaseClient client,
+    required this._client,
     FirebaseMessaging? messaging,
     FlutterSecureStorage? storage,
-  })  : _client = client,
-        _messaging = messaging ?? FirebaseMessaging.instance,
-        _storage = storage ?? const FlutterSecureStorage();
+  }) : _providedMessaging = messaging,
+       _storage = storage ?? const FlutterSecureStorage();
 
   static const String _tokenStorageKey = 'afterword_fcm_token';
 
   final SupabaseClient _client;
-  final FirebaseMessaging _messaging;
+  final FirebaseMessaging? _providedMessaging;
+  FirebaseMessaging get _messaging =>
+      _providedMessaging ?? FirebaseMessaging.instance;
   final FlutterSecureStorage _storage;
 
   final FlutterLocalNotificationsPlugin _localNotifications =
@@ -45,7 +46,9 @@ class PushService {
     try {
       debugPrint('[PUSH] Initializing PushService...');
 
-      const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
+      const androidSettings = AndroidInitializationSettings(
+        '@mipmap/ic_launcher',
+      );
       const darwinSettings = DarwinInitializationSettings(
         requestAlertPermission: false,
         requestBadgePermission: false,
@@ -59,7 +62,8 @@ class PushService {
 
       await _localNotifications
           .resolvePlatformSpecificImplementation<
-              AndroidFlutterLocalNotificationsPlugin>()
+            AndroidFlutterLocalNotificationsPlugin
+          >()
           ?.requestNotificationsPermission();
 
       final authStatus = await _messaging.requestPermission(
@@ -80,45 +84,52 @@ class PushService {
         sound: true,
       );
 
-      _onMessageSubscription = FirebaseMessaging.onMessage.listen(
-        (message) async {
-          final notification = message.notification;
-          if (notification == null) return;
+      _onMessageSubscription = FirebaseMessaging.onMessage.listen((
+        message,
+      ) async {
+        final notification = message.notification;
+        if (notification == null ||
+            _currentUserId == null ||
+            _client.auth.currentUser?.id != _currentUserId) {
+          return;
+        }
+        // iOS already presents foreground alerts through Firebase.
+        if (defaultTargetPlatform == TargetPlatform.iOS) return;
 
-          const androidDetails = AndroidNotificationDetails(
-            'afterword_push',
-            'Afterword alerts',
-            channelDescription: 'Remote notifications from Afterword.',
-            importance: Importance.high,
-            priority: Priority.high,
-          );
+        const androidDetails = AndroidNotificationDetails(
+          'afterword_push',
+          'Afterword alerts',
+          channelDescription: 'Remote notifications from Afterword.',
+          importance: Importance.high,
+          priority: Priority.high,
+        );
 
-          const darwinDetails = DarwinNotificationDetails(
-            presentAlert: true,
-            presentBadge: true,
-            presentSound: true,
-          );
+        const darwinDetails = DarwinNotificationDetails(
+          presentAlert: true,
+          presentBadge: true,
+          presentSound: true,
+        );
 
-          await _localNotifications.show(
-            id: notification.hashCode,
-            title: notification.title,
-            body: notification.body,
-            notificationDetails: const NotificationDetails(
-              android: androidDetails,
-              iOS: darwinDetails,
-            ),
-          );
-        },
-      );
+        await _localNotifications.show(
+          id: notification.hashCode,
+          title: notification.title,
+          body: notification.body,
+          notificationDetails: const NotificationDetails(
+            android: androidDetails,
+            iOS: darwinDetails,
+          ),
+        );
+      });
 
       _tokenRefreshSubscription = _messaging.onTokenRefresh.listen(
         (token) async {
           try {
-            debugPrint('[PUSH] Token refreshed');
-            await _storage.write(key: _tokenStorageKey, value: token);
-            if (_currentUserId != null) {
-              await _upsertToken(userId: _currentUserId!, token: token);
+            final userId = _currentUserId;
+            if (userId == null || _client.auth.currentUser?.id != userId) {
+              return;
             }
+            await _storage.write(key: _tokenStorageKey, value: token);
+            await _upsertToken(userId: userId, token: token);
           } catch (e) {
             debugPrint('[PUSH] Token refresh handling failed: $e');
           }
@@ -137,8 +148,13 @@ class PushService {
 
   Future<void> onSignIn(String userId) async {
     if (!_isSupportedPlatform()) return;
+    if (_client.auth.currentUser?.id != userId) return;
+    if (_currentUserId != userId) _lastTokenAttempt = null;
     _currentUserId = userId;
     await initialize();
+    if (_currentUserId != userId || _client.auth.currentUser?.id != userId) {
+      return;
+    }
 
     // Debounce: skip if we already tried within the cooldown window.
     // Prevents retry spam when FIS_AUTH_ERROR keeps failing.
@@ -150,14 +166,15 @@ class PushService {
     _lastTokenAttempt = now;
 
     try {
-      debugPrint('[PUSH] Fetching FCM token for $userId...');
       final token = await _messaging.getToken();
       if (token == null || token.isEmpty) {
         debugPrint('[PUSH] FCM token was null/empty');
         return;
       }
 
-      debugPrint('[PUSH] FCM token obtained (${token.substring(0, 12)}...)');
+      if (_currentUserId != userId || _client.auth.currentUser?.id != userId) {
+        return;
+      }
       await _storage.write(key: _tokenStorageKey, value: token);
       await _upsertToken(userId: userId, token: token);
       debugPrint('[PUSH] Token registered in push_devices');
@@ -167,35 +184,50 @@ class PushService {
   }
 
   Future<void> onSignOut() async {
-    final token = await _storage.read(key: _tokenStorageKey);
+    if (!_isSupportedPlatform()) return;
+    final userId = _currentUserId ?? _client.auth.currentUser?.id;
     _currentUserId = null;
     _lastTokenAttempt = null;
+    final token = await _storage.read(key: _tokenStorageKey);
+    if (_currentUserId != null) return;
 
     if (token != null && token.isNotEmpty) {
       try {
-        if (_client.auth.currentUser != null) {
-          await _client.from('push_devices').delete().eq('fcm_token', token);
+        if (userId != null && _client.auth.currentUser?.id == userId) {
+          await _client
+              .from('push_devices')
+              .delete()
+              .eq('user_id', userId)
+              .eq('fcm_token', token);
         }
-      } catch (_) {
-      }
+      } catch (_) {}
     }
 
-    await _storage.delete(key: _tokenStorageKey);
+    if (_currentUserId != null) return;
+    try {
+      await _messaging.deleteToken().timeout(const Duration(seconds: 5));
+    } catch (_) {
+      debugPrint('[PUSH] Could not revoke the device token');
+    }
+    if (_currentUserId == null) await _storage.delete(key: _tokenStorageKey);
   }
 
-  Future<void> _upsertToken({required String userId, required String token}) async {
+  Future<void> _upsertToken({
+    required String userId,
+    required String token,
+  }) async {
+    if (_currentUserId != userId || _client.auth.currentUser?.id != userId) {
+      return;
+    }
     final platform = _platformName();
 
-    await _client.from('push_devices').upsert(
-      {
-        'user_id': userId,
-        'fcm_token': token,
-        'platform': platform,
-        'last_seen_at': DateTime.now().toUtc().toIso8601String(),
-        'updated_at': DateTime.now().toUtc().toIso8601String(),
-      },
-      onConflict: 'fcm_token',
-    );
+    await _client.from('push_devices').upsert({
+      'user_id': userId,
+      'fcm_token': token,
+      'platform': platform,
+      'last_seen_at': DateTime.now().toUtc().toIso8601String(),
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    }, onConflict: 'fcm_token');
   }
 
   String _platformName() {

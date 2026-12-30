@@ -313,9 +313,10 @@ class _ForeverLetterCard extends StatelessWidget {
     final s = entry.scheduledAt;
     if (s == null) return null;
     final now = DateTime.now().toUtc();
-    final thisYear = DateTime.utc(now.year, s.month, s.day, 12);
+    if (s.isAfter(now)) return s;
+    final thisYear = annualDelivery(s, now.year);
     if (thisYear.isAfter(now)) return thisYear;
-    return DateTime.utc(now.year + 1, s.month, s.day, 12);
+    return annualDelivery(s, now.year + 1);
   }
 
   @override
@@ -335,8 +336,8 @@ class _ForeverLetterCard extends StatelessWidget {
     Color progressColor = accent.withValues(alpha: 0.6);
 
     if (lastSent != null && lastSent >= now.year && date != null) {
-      final sentDate = DateTime.utc(now.year, date.month, date.day, 12);
-      final nextDate = DateTime.utc(now.year + 1, date.month, date.day, 12);
+      final sentDate = annualDelivery(date, now.year);
+      final nextDate = annualDelivery(date, now.year + 1);
       final totalDays = nextDate.difference(sentDate).inDays;
       final daysLeft = nextDate.difference(now).inDays;
       progress =

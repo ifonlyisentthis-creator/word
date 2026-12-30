@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:bip39/bip39.dart' as bip39;
@@ -37,11 +38,16 @@ class SupabaseKeyBackupRemoteStore implements KeyBackupRemoteStore {
   }
 
   @override
-  Future<void> saveEncryptedBackup(String userId, String encryptedBackup) async {
+  Future<void> saveEncryptedBackup(
+    String userId,
+    String encryptedBackup,
+  ) async {
     await _client
         .from('profiles')
         .update({'key_backup_encrypted': encryptedBackup})
-        .eq('id', userId);
+        .eq('id', userId)
+        .select('id')
+        .single();
   }
 }
 
@@ -49,10 +55,9 @@ class KeyBackupService {
   KeyBackupService({
     SupabaseClient? client,
     KeyBackupRemoteStore? remoteStore,
-    required KeyMaterialStore deviceSecretService,
-  })  : assert(client != null || remoteStore != null),
-        _remoteStore = remoteStore ?? SupabaseKeyBackupRemoteStore(client!),
-        _deviceSecretService = deviceSecretService;
+    required this._deviceSecretService,
+  }) : assert(client != null || remoteStore != null),
+       _remoteStore = remoteStore ?? SupabaseKeyBackupRemoteStore(client!);
 
   final KeyBackupRemoteStore _remoteStore;
   final KeyMaterialStore _deviceSecretService;
@@ -77,8 +82,12 @@ class KeyBackupService {
     final mnemonic = normalizeRecoveryPhrase(bip39.generateMnemonic());
 
     // Read current local keys
-    final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(userId: userId);
-    final deviceKey = await _deviceSecretService.loadOrCreateDeviceWrappingKey(userId: userId);
+    final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(
+      userId: userId,
+    );
+    final deviceKey = await _deviceSecretService.loadOrCreateDeviceWrappingKey(
+      userId: userId,
+    );
     final hmacBytes = await hmacKey.extractBytes();
     final deviceBytes = await deviceKey.extractBytes();
 
@@ -110,7 +119,10 @@ class KeyBackupService {
     await _remoteStore.saveEncryptedBackup(userId, backup);
 
     // Store mnemonic locally so user can re-reveal it
-    await _deviceSecretService.storeMnemonic(userId: userId, mnemonic: mnemonic);
+    await _deviceSecretService.storeMnemonic(
+      userId: userId,
+      mnemonic: mnemonic,
+    );
 
     return mnemonic;
   }
@@ -156,24 +168,30 @@ class KeyBackupService {
 
     // Overwrite local keys for this account
     await _deviceSecretService.storeHmacKey(userId: userId, bytes: hmacBytes);
-    await _deviceSecretService.storeDeviceWrappingKey(userId: userId, bytes: deviceBytes);
+    await _deviceSecretService.storeDeviceWrappingKey(
+      userId: userId,
+      bytes: deviceBytes,
+    );
 
     // Store mnemonic locally for re-reveal
-    await _deviceSecretService.storeMnemonic(userId: userId, mnemonic: normalized);
+    await _deviceSecretService.storeMnemonic(
+      userId: userId,
+      mnemonic: normalized,
+    );
   }
 
   _EncryptedBackupBlob _parseBackupBlob(String backupStr) {
     try {
+      if (backupStr.length > 4096) {
+        throw const KeyBackupFailure('Corrupted backup data.');
+      }
       final decoded = jsonDecode(backupStr);
       if (decoded is! Map<String, dynamic>) {
         throw const KeyBackupFailure('Corrupted backup data.');
       }
 
       final version = decoded['v'];
-      final parsedVersion = version is num
-          ? version.toInt()
-          : int.tryParse(version?.toString() ?? '1');
-      if (parsedVersion != 1) {
+      if (version != 1 && version != '1') {
         throw const KeyBackupFailure('Unsupported backup format.');
       }
 
@@ -182,7 +200,10 @@ class KeyBackupService {
       final cipherText = _decodeBase64Field(decoded, 'ct');
       final mac = _decodeBase64Field(decoded, 'mac');
 
-      if (salt.length < 8 || nonce.isEmpty || cipherText.isEmpty || mac.isEmpty) {
+      if (salt.length != 16 ||
+          nonce.length != 12 ||
+          cipherText.length != 64 ||
+          mac.length != 16) {
         throw const KeyBackupFailure('Corrupted backup data.');
       }
 
@@ -211,7 +232,14 @@ class KeyBackupService {
     }
   }
 
-  Future<SecretKey> _deriveKey(String mnemonic, Uint8List salt) async {
+  // Preserve the original backup format and keep PBKDF2 off the UI isolate.
+  static Future<SecretKey> _deriveKey(String mnemonic, Uint8List salt) =>
+      Isolate.run(() => _deriveInBackground(mnemonic, salt));
+
+  static Future<SecretKey> _deriveInBackground(
+    String mnemonic,
+    Uint8List salt,
+  ) async {
     final pbkdf2 = Pbkdf2(
       macAlgorithm: Hmac.sha256(),
       iterations: _pbkdf2Iterations,

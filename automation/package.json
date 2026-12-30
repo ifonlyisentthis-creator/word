@@ -1,0 +1,10 @@
+{
+  "name": "afterword-static-assets",
+  "private": true,
+  "dependencies": {
+    "@supabase/supabase-js": "2.120.1"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.6.3"
+  }
+}

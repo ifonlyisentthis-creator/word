@@ -24,16 +24,12 @@ enum CheckInResult {
 
 class HomeController extends ChangeNotifier {
   HomeController({
-    required ProfileService profileService,
+    required this._profileService,
 
-    required AccountService accountService,
+    required this._accountService,
 
-    required ThemeProvider themeProvider,
-  }) : _profileService = profileService,
-
-       _accountService = accountService,
-
-       _themeProvider = themeProvider;
+    required this._themeProvider,
+  });
 
   bool _isDisposed = false;
 

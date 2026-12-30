@@ -1,57 +1,39 @@
 # Afterword
 
-A secure, time-locked digital vault. Create encrypted messages and audio recordings that are delivered to designated recipients — or permanently erased — when your check-in timer expires.
+Afterword stores encrypted text and audio. Guardian Vault uses a check-in timer, Time Capsule schedules individual entries, and Forever Letters repeat annually. Depending on the entry, the worker sends a recipient email or destroys the entry.
 
-## Architecture
+## Current release
 
-- **Flutter** (Android-first) mobile client
-- **Supabase** — database, auth, storage, Edge Functions
-- **Heartbeat script** (`automation/heartbeat.py`) — UTC scheduler (every 15 minutes) for timer expiry, notifications, subscription enforcement, bot cleanup
-- **Viewer** (`viewer/`) — static web page for recipients to decrypt messages client-side
+Read [the change report](doc/upgrade_report.md) and [the rollout checklist](doc/release_checklist.md) before updating an existing deployment. The new worker and client require [migration 84](supabase/sql_84_delivery_safety.sql). The historical SQL files overlap and must be reconciled with the deployed schema.
 
-## Timer Tiers
+## Components
 
-| Tier | Timer Range | Vault Limit | Features |
-|------|-------------|-------------|----------|
-| Free | 30 days (fixed) | 3 text | Push notifications |
-| Pro Monthly/Yearly | 7–365 days | Unlimited text | Custom timer, Protocol Zero (erase mode), email warning |
-| Lifetime | 7–3650 days | Unlimited text + 10 min audio | All Pro features, all themes & styles |
+| Path | Responsibility |
+| --- | --- |
+| lib, android, ios | Flutter app, device keys, recording, playback, check-ins, purchases and notifications |
+| supabase | PostgreSQL policies, transactional RPCs, metadata encryption and subscription verification |
+| automation | Python heartbeat, cleanup, tests and static web build |
+| web, admin, viewer | Landing page, operator dashboard and recipient viewer |
 
-## Encryption Flow
+## Limits
 
-1. Client encrypts content with a locally-generated key
-2. Key is wrapped with a server-managed secret for delivery
-3. On timer expiry, server retrieves the delivery key and emails it to the recipient
-4. Recipient decrypts content entirely in their browser — key never returns to the server
+| Plan | Timer in days | Entries | Audio budget |
+| --- | --- | --- | --- |
+| Free | 30 | 3 | None |
+| Pro | 7 to 365 | 20 | 60 seconds |
+| Lifetime | 7 to 3650 | 30 | 600 seconds |
 
-## Subscription Handling
+Active, sending and retained sent entries count toward the limit. Standard deliveries expire 30 days after the database records delivery. A recurring revision is released after its first acknowledged send. Paid features include recurring delivery and destruction.
 
-- **Refund (Pro)**: Immediately revert to free tier (timer → 30 days, themes → default). Keep all vault entries.
-- **Refund (Lifetime)**: Same as Pro, plus delete audio vault entries.
-- **Non-renewal**: Same reversion at end of billing period.
-- **All cases**: Notification email sent to user. Timer restarts fresh at 30 days.
+The app encrypts content on the device. In standard delivery the worker can unwrap the delivery key and include it in email. With separate key sharing the sender provides the key independently. The recipient viewer decrypts locally. Keep the worker and Edge Function secrets out of the app and static site.
 
-## Bot Prevention
+## Development
 
-Accounts with zero activity (no check-ins, no vaults, no history) are automatically deleted after 90 days.
-
-## Key Rules
-
-- **Timer resets only on**: Soul Fire check-in, timer adjustment, or account deletion
-- **Timer only runs if** at least one vault entry exists
-- **Each vault entry is independent**: separate recipient, separate encryption, separate delivery
-- **Limits auto-reset** after grace period data deletion (count-based enforcement)
-
-## Run (dev)
+Use Flutter 3.47.0 to match CI. The package minimum is Flutter 3.44 and Dart 3.12. The iOS target is 15.0. Android uses JDK 17. Use a separate staging project and public client credentials for local development.
 
 ```powershell
+flutter pub get --enforce-lockfile
 flutter run --dart-define=SUPABASE_URL="..." --dart-define=SUPABASE_ANON_KEY="..." --dart-define=REVENUECAT_API_KEY="..." --dart-define=GOOGLE_WEB_CLIENT_ID="..."
 ```
 
-## SQL
-
-Run these in order on existing projects:
-
-1. `supabase/v35_downgrade_and_cleanup.sql` (downgrade/lifecycle grants)
-2. `supabase/v36_theme_preferences_alignment.sql` (theme/soul-fire enum alignment)
-3. `supabase/v37_account_deletion_rpc.sql` (true auth-user account deletion RPC)
+The optional client settings are REVENUECAT_ENTITLEMENT_ID, SUPABASE_AUTH_REDIRECT_URL and WEB_VIEWER_BASE_URL. See the [worker guide](automation/README.md) for server configuration and the [checklist](doc/release_checklist.md) for test commands.

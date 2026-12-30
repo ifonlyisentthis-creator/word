@@ -4,7 +4,7 @@ import 'package:cryptography/cryptography.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class ServerCryptoService {
-  ServerCryptoService({required SupabaseClient client}) : _client = client;
+  ServerCryptoService({required this._client});
 
   final SupabaseClient _client;
 

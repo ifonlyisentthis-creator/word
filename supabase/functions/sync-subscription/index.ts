@@ -28,7 +28,7 @@
  *   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY
  */
 
-export {};
+import { resolvePlan } from "../_shared/subscription.ts";
 
 declare const Deno: {
   env: { get(name: string): string | undefined };
@@ -43,6 +43,8 @@ interface RevenueCatWebhookEvent {
     type: string;
     app_user_id: string;
     aliases?: string[];
+    transferred_from?: string[];
+    transferred_to?: string[];
     original_app_user_id?: string;
     product_id?: string;
     entitlement_ids?: string[];
@@ -109,43 +111,11 @@ async function resolveSubscriptionStatus(
   );
 
   if (!rcRes.ok) {
-    const text = await rcRes.text();
-    throw new Error(`RevenueCat API ${rcRes.status}: ${text}`);
+    throw new Error(`RevenueCat API ${rcRes.status}`);
   }
 
   const rcData = (await rcRes.json()) as RevenueCatSubscriber;
-  const subscriber = rcData.subscriber;
-  const entitlementsRaw =
-    subscriber && typeof subscriber.entitlements === "object" && subscriber.entitlements
-      ? subscriber.entitlements
-      : {};
-
-  const activeEntitlements = Object.entries(entitlementsRaw).filter(([, ent]) => {
-    if (!ent || typeof ent !== "object") return false;
-    const expiresDate =
-      "expires_date" in ent && typeof ent.expires_date === "string"
-        ? ent.expires_date
-        : null;
-    if (!expiresDate) return true; // lifetime / non-expiring
-    return new Date(expiresDate) > new Date();
-  });
-
-  const hasEntitlement = activeEntitlements.some(([key]) => key === entitlementId);
-
-  const isLifetime = activeEntitlements.some(([, ent]) => {
-    const productId =
-      ent &&
-      typeof ent === "object" &&
-      "product_identifier" in ent &&
-      typeof ent.product_identifier === "string"
-        ? ent.product_identifier
-        : "";
-    return productId.toLowerCase().includes("lifetime");
-  });
-
-  if (isLifetime) return "lifetime";
-  if (hasEntitlement) return "pro";
-  return "free";
+  return resolvePlan(rcData, entitlementId);
 }
 
 /**
@@ -174,15 +144,13 @@ async function updateSubscriptionStatus(
   );
 
   if (!rpcRes.ok) {
-    const detail = await rpcRes.text();
-    throw new Error(`Supabase RPC ${rpcRes.status}: ${detail}`);
+    throw new Error(`Supabase RPC ${rpcRes.status}`);
   }
 }
 
 // Event types that don't require a status re-evaluation
 const IGNORED_EVENTS = new Set([
   "SUBSCRIBER_ALIAS",
-  "TRANSFER",
   "TEST",
 ]);
 
@@ -232,91 +200,51 @@ Deno.serve(async (req: Request) => {
   }
 
   const event = payload?.event;
-  if (!event || !event.type || !event.app_user_id) {
+  if (event?.type && IGNORED_EVENTS.has(event.type)) {
+    return jsonResponse({ status: "ignored", event_type: event.type });
+  }
+  const validId = (id: unknown): id is string =>
+    typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+  if (event?.type === "TRANSFER") {
+    if (!Array.isArray(event.transferred_to) || !Array.isArray(event.transferred_from)) {
+      return jsonResponse({ error: "Missing transfer accounts" }, 400);
+    }
+    const ids = new Set([...event.transferred_to, ...event.transferred_from].filter(validId));
+    // The two arrays can have different lengths and contain anonymous aliases.
+    // Recheck both sides independently, even if an earlier lookup failed.
+    let failed = false;
+    for (const id of ids) {
+      try {
+        const plan = await resolveSubscriptionStatus(rcSecret, entitlementId, id);
+        await updateSubscriptionStatus(supabaseUrl, serviceRoleKey, id, plan);
+      } catch {
+        failed = true;
+      }
+    }
+    return failed ? jsonResponse({ error: "Transfer verification incomplete" }, 502)
+      : jsonResponse({ status: "verified", accounts: ids.size });
+  }
+  if (!event || !event.type || typeof event.app_user_id !== "string" || !event.app_user_id) {
     return jsonResponse({ error: "Missing event data" }, 400);
   }
 
   const eventType = event.type;
-  const appUserId = event.app_user_id;
-
-  // ── 4. Skip events that don't affect subscription status ──
-  if (IGNORED_EVENTS.has(eventType)) {
-    return jsonResponse({ status: "ignored", event_type: eventType });
-  }
-
-  // ── 5. Collect all candidate user IDs ──
-  // RevenueCat may send an anonymous ID, original ID, or aliases.
-  // We try all of them to find the matching Supabase profile.
-  const candidateIds: string[] = [appUserId];
-  if (event.original_app_user_id && event.original_app_user_id !== appUserId) {
-    candidateIds.push(event.original_app_user_id);
-  }
-  if (event.aliases && Array.isArray(event.aliases)) {
-    for (const alias of event.aliases) {
-      if (alias && !candidateIds.includes(alias)) {
-        candidateIds.push(alias);
-      }
-    }
-  }
-  // Filter to only UUID-shaped strings (Supabase profile IDs are UUIDs)
-  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-  const validUserIds = candidateIds.filter((id) => uuidPattern.test(id));
-
-  if (validUserIds.length === 0) {
-    console.log(
-      `[sync-subscription] ${eventType}: no UUID-shaped IDs found in candidates: ${candidateIds.join(", ")}`,
-    );
-    return jsonResponse({
-      status: "skipped",
-      reason: "no valid Supabase user ID found",
-      event_type: eventType,
-    });
-  }
-
-  // ── 6. Resolve current subscription status from RevenueCat ──
-  // We ALWAYS re-query RevenueCat rather than trusting the webhook payload,
-  // because the webhook may arrive out of order or be replayed.
-  // The GET /subscribers endpoint gives us the authoritative current state.
-  // Try with the primary app_user_id first (RevenueCat knows this ID).
-  let newStatus: string;
-  try {
-    newStatus = await resolveSubscriptionStatus(rcSecret, entitlementId, appUserId);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "Unknown error";
-    console.error(`[sync-subscription] RC lookup failed for ${appUserId}: ${msg}`);
-    return jsonResponse({ error: "RevenueCat lookup failed", detail: msg }, 502);
-  }
-
-  // ── 7. Update Supabase — try each valid UUID until one matches ──
-  let updatedUserId: string | null = null;
-  for (const userId of validUserIds) {
+  const candidateIds = new Set([event.app_user_id, event.original_app_user_id,
+    ...(Array.isArray(event.aliases) ? event.aliases : [])].filter(validId));
+  if (!candidateIds.size) return jsonResponse({ status: "skipped", event_type: eventType });
+  for (const id of candidateIds) {
+    let status;
     try {
-      await updateSubscriptionStatus(supabaseUrl, serviceRoleKey, userId, newStatus);
-      updatedUserId = userId;
-      break; // Success — stop trying
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Unknown error";
-      console.log(`[sync-subscription] Update attempt for ${userId} failed: ${msg}`);
+      status = await resolveSubscriptionStatus(rcSecret, entitlementId, id);
+    } catch {
+      return jsonResponse({ error: "RevenueCat lookup failed" }, 502);
+    }
+    try {
+      await updateSubscriptionStatus(supabaseUrl, serviceRoleKey, id, status);
+      return jsonResponse({ status, event_type: eventType, app_user_id: id });
+    } catch {
+      console.error("[sync-subscription] Could not update candidate");
     }
   }
-
-  if (!updatedUserId) {
-    console.error(
-      `[sync-subscription] DB update failed for all candidate IDs: ${validUserIds.join(", ")}`,
-    );
-    return jsonResponse({ error: "Database update failed for all candidate IDs" }, 500);
-  }
-
-  console.log(
-    `[sync-subscription] ${eventType} → ${updatedUserId} → ${newStatus}` +
-      (updatedUserId !== appUserId ? ` (resolved from ${appUserId})` : ""),
-  );
-
-  // ── 7. Return success ──
-  // RevenueCat expects a 200 response to consider the webhook delivered.
-  return jsonResponse({
-    status: newStatus,
-    event_type: eventType,
-    app_user_id: appUserId,
-  });
+  return jsonResponse({ error: "Database update failed for all candidate IDs" }, 500);
 });

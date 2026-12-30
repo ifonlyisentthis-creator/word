@@ -23,7 +23,7 @@
  *   SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, SUPABASE_ANON_KEY
  */
 
-export {};
+import { resolvePlan } from "../_shared/subscription.ts";
 
 declare const Deno: {
   env: { get(name: string): string | undefined };
@@ -163,11 +163,9 @@ Deno.serve(async (req: Request) => {
       }
     );
     if (!rcRes.ok) {
-      const text = await rcRes.text();
       return new Response(
         JSON.stringify({
           error: "RevenueCat API error",
-          detail: text,
           rc_status: rcRes.status,
         }),
         { headers, status: 502 }
@@ -186,49 +184,13 @@ Deno.serve(async (req: Request) => {
   }
 
   // ── 4. Determine subscription status ───────────────────────────────
-  const subscriber = rcData.subscriber;
-  const entitlementsRaw =
-    subscriber && typeof subscriber.entitlements === "object" && subscriber.entitlements
-      ? subscriber.entitlements
-      : {};
-  const activeEntitlements = Object.entries(entitlementsRaw).filter(([, ent]) => {
-    if (!ent || typeof ent !== "object") return false;
-    const expiresDate =
-      "expires_date" in ent && typeof ent.expires_date === "string"
-        ? ent.expires_date
-        : null;
-    if (!expiresDate) return true; // lifetime / non-expiring
-    return new Date(expiresDate) > new Date();
-  });
-
-  const hasEntitlement = activeEntitlements.some(
-    ([key]) => key === entitlementId
-  );
-
-  // Check for lifetime product ONLY in active entitlements.
-  // Do NOT check non_subscriptions — it includes refunded purchases,
-  // so a user who bought lifetime and got a refund would still match.
-  const isLifetime = activeEntitlements.some(([, ent]) => {
-    const productId =
-      ent &&
-      typeof ent === "object" &&
-      "product_identifier" in ent &&
-      typeof ent.product_identifier === "string"
-        ? ent.product_identifier
-        : "";
-    return productId.toLowerCase().includes("lifetime");
-  });
-
   let status: string;
-  if (isLifetime) {
-    status = "lifetime";
-  } else if (hasEntitlement) {
-    status = "pro";
-  } else {
-    status = "free";
+  try {
+    status = resolvePlan(rcData, entitlementId);
+  } catch {
+    return new Response(JSON.stringify({ error: "Incomplete subscription data" }), { headers, status: 502 });
   }
 
-  // ── 5. Update profiles via service_role through Supabase RPC REST ───
   try {
     const rpcRes = await fetchWithTimeout(
       `${supabaseUrl}/rest/v1/rpc/edge_set_subscription_status`,
@@ -247,11 +209,9 @@ Deno.serve(async (req: Request) => {
     );
 
     if (!rpcRes.ok) {
-      const detailText = await rpcRes.text();
       return new Response(
         JSON.stringify({
           error: "Profile update failed",
-          detail: detailText,
           supabase_status: rpcRes.status,
         }),
         { headers, status: 500 },

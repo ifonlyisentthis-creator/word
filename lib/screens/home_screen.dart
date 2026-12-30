@@ -17,8 +17,6 @@ import '../services/account_service.dart';
 
 import '../services/auth_controller.dart';
 
-import '../services/crypto_service.dart';
-
 import '../services/device_secret_service.dart';
 
 import '../services/home_controller.dart';
@@ -29,11 +27,7 @@ import '../services/revenuecat_controller.dart';
 
 import '../services/theme_provider.dart';
 
-import '../services/server_crypto_service.dart';
-
 import '../services/vault_controller.dart';
-
-import '../services/vault_service.dart';
 
 import '../widgets/ambient_background.dart';
 
@@ -77,18 +71,6 @@ class HomeScreen extends StatelessWidget {
 
         accountService: AccountService(
           client: Supabase.instance.client,
-
-          vaultService: VaultService(
-            client: Supabase.instance.client,
-
-            cryptoService: CryptoService(),
-
-            serverCryptoService: ServerCryptoService(
-              client: Supabase.instance.client,
-            ),
-
-            deviceSecretService: DeviceSecretService(),
-          ),
 
           deviceSecretService: DeviceSecretService(),
         ),

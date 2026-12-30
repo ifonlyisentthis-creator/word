@@ -9,7 +9,7 @@
     />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; base-uri 'none'; form-action 'self' https://*.supabase.co; frame-ancestors 'none'; object-src 'none'; connect-src 'self' https://*.supabase.co; img-src 'self' data: blob:; media-src 'self' blob:; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com"
+      content="default-src 'self'; base-uri 'none'; form-action 'self' https://*.supabase.co; object-src 'none'; connect-src 'self' https://*.supabase.co; img-src 'self' data: blob:; media-src 'self' blob:; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com"
     />
     <title>Afterword &middot; Admin</title>
 
@@ -161,11 +161,7 @@
     <!-- Toast container -->
     <div id="toast-container" class="toast-container"></div>
 
-    <script
-      src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.43.1/dist/umd/supabase.js"
-      integrity="sha384-UQqa4F22t61OBek5p1lbENZrwKyvyv2zZ3/9D1u3HdkoEz/0mHwAuIQyFoH+NGVM"
-      crossorigin="anonymous"
-    ></script>
+    <script src="supabase.js"></script>
     <script src="config.js"></script>
     <script src="admin.js"></script>
   </body>

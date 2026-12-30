@@ -17,7 +17,9 @@ function getClient() {
   if (!url || !key || url.includes("YOUR_") || key.includes("YOUR_")) {
     return null;
   }
-  _supabaseClient = supabase.createClient(url, key);
+  _supabaseClient = supabase.createClient(url, key, {
+    auth: { storage: window.sessionStorage, flowType: "pkce", storageKey: "afterword-admin" },
+  });
   return _supabaseClient;
 }
 
@@ -68,7 +70,7 @@ function esc(str) {
   if (str == null) return "";
   const d = document.createElement("div");
   d.textContent = String(str);
-  return d.innerHTML;
+  return d.innerHTML.replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
 function showToast(message, type) {
@@ -92,7 +94,7 @@ function showModal(title, body, confirmText, opts) {
       <div class="modal">
         <h3 class="modal-title">${esc(title)}</h3>
         <div class="modal-body">${body}</div>
-        ${pin ? `<div class="field" style="margin-top:12px"><label>Enter PIN to confirm</label><input class="modal-pin" type="password" placeholder="PIN" autocomplete="off" /></div>` : ""}
+        ${pin ? `<div class="field" style="margin-top:12px"><label>Type DELETE to confirm</label><input class="modal-pin" type="password" placeholder="DELETE" autocomplete="off" /></div>` : ""}
         <div class="modal__actions">
           <button class="btn btn--ghost modal-cancel">Cancel</button>
           <button class="btn btn--danger modal-confirm" ${pin ? "disabled" : ""}>${esc(confirmText || "Confirm")}</button>
@@ -157,6 +159,7 @@ const loginError = document.getElementById("login-status");
 const userEmailDisplay = document.getElementById("admin-email");
 const signOutBtn = document.getElementById("signout-btn");
 
+let sessionGeneration = 0;
 let currentSession = null;
 let currentUserEmail = null;
 
@@ -183,13 +186,20 @@ function showScreen(screen) {
 }
 
 async function handleSession(session) {
+  const generation = ++sessionGeneration;
   currentSession = session;
   if (!session) {
+    currentUserEmail = null;
+    dashboardStats = null;
+    userEmailDisplay.textContent = "";
+    document.querySelectorAll(".modal-overlay").forEach(node => node.remove());
+    adminPanel.querySelectorAll('[id$="-content"]').forEach(node => node.replaceChildren());
     showScreen(loginScreen);
     return;
   }
   currentUserEmail = session.user?.email || "";
   const isAdmin = await checkAdmin();
+  if (generation !== sessionGeneration) return;
   if (isAdmin) {
     if (userEmailDisplay) userEmailDisplay.textContent = currentUserEmail;
     showScreen(adminPanel);
@@ -230,6 +240,7 @@ if (loginBtn) {
     try {
       const { error } = await client.auth.signInWithPassword({ email, password });
       if (error) throw error;
+      document.getElementById("login-password").value = "";
     } catch (err) {
       loginError.textContent = err.message || "Login failed.";
     }
@@ -598,7 +609,7 @@ function bindUsersEvents() {
         "Ban User",
         `<p>This will <strong>permanently delete</strong> all data for <strong>${esc(email)}</strong> and block them from signing up again.</p>`,
         "Ban & Delete",
-        { pin: "2000" }
+        { pin: "DELETE" }
       );
       if (!confirmed) return;
       try {
@@ -620,7 +631,7 @@ function bindUsersEvents() {
         "Delete User",
         `<p>This will permanently delete <strong>${esc(email)}</strong> and ALL their data. This cannot be undone.</p>`,
         "Delete Forever",
-        { pin: "2000" }
+        { pin: "DELETE" }
       );
       if (!confirmed) return;
       try {
@@ -950,7 +961,7 @@ function bindEntryLookupEvents(d) {
       "Ban User",
       `<p>This will <strong>permanently delete</strong> all data for <strong>${esc(email)}</strong> and block them from signing up again.</p>`,
       "Ban & Delete",
-      { pin: "2000" }
+      { pin: "DELETE" }
     );
     if (!confirmed) return;
     try {

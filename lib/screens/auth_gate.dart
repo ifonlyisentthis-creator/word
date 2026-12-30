@@ -8,7 +8,6 @@ import '../services/auth_controller.dart';
 
 import '../widgets/ambient_background.dart';
 
-import 'app_lock_gate.dart';
 
 import 'home_screen.dart';
 
@@ -51,7 +50,7 @@ class _AuthGateState extends State<AuthGate> {
 
         if (authController.isSignedIn) {
 
-          return const AppLockGate(child: HomeScreen());
+          return HomeScreen(key: ValueKey(authController.user?.id));
 
         }
 

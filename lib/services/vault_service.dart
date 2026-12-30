@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:path_provider/path_provider.dart';
@@ -13,16 +14,12 @@ import 'server_crypto_service.dart';
 
 class VaultService {
   VaultService({
-    required SupabaseClient client,
-    required CryptoService cryptoService,
-    required ServerCryptoService serverCryptoService,
-    required DeviceSecretService deviceSecretService,
+    required this._client,
+    required this._cryptoService,
+    required this._serverCryptoService,
+    required this._deviceSecretService,
     Uuid? uuid,
-  })  : _client = client,
-        _cryptoService = cryptoService,
-        _serverCryptoService = serverCryptoService,
-        _deviceSecretService = deviceSecretService,
-        _uuid = uuid ?? const Uuid();
+  }) : _uuid = uuid ?? const Uuid();
 
   static const String _audioBucket = 'vault-audio';
 
@@ -46,9 +43,10 @@ class VaultService {
         await _client.auth.refreshSession();
         return;
       }
-      final expiresTime =
-          DateTime.fromMillisecondsSinceEpoch(expiresAt * 1000);
-      if (expiresTime.isBefore(DateTime.now().add(const Duration(minutes: 5)))) {
+      final expiresTime = DateTime.fromMillisecondsSinceEpoch(expiresAt * 1000);
+      if (expiresTime.isBefore(
+        DateTime.now().add(const Duration(minutes: 5)),
+      )) {
         await _client.auth.refreshSession();
       }
     } catch (_) {
@@ -70,17 +68,21 @@ class VaultService {
   }
 
   Future<VaultEntryPayload> decryptEntry(VaultEntry entry) async {
-    final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(userId: entry.userId);
-    final deviceWrappingKey =
-        await _deviceSecretService.loadOrCreateDeviceWrappingKey(userId: entry.userId);
+    final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(
+      userId: entry.userId,
+    );
+    final deviceWrappingKey = await _deviceSecretService
+        .loadOrCreateDeviceWrappingKey(userId: entry.userId);
 
     final dataKey = await _decryptMetadataKey(
       entry.dataKeyEncrypted,
       hmacKey: hmacKey,
       deviceWrappingKey: deviceWrappingKey,
     );
-    final plaintext =
-        await _cryptoService.decryptText(entry.payloadEncrypted, dataKey);
+    final plaintext = await _cryptoService.decryptText(
+      entry.payloadEncrypted,
+      dataKey,
+    );
     final recipient = entry.recipientEncrypted == null
         ? null
         : await _decryptMetadataText(
@@ -98,6 +100,7 @@ class VaultService {
 
   Future<VaultEntry> createEntry(String userId, VaultEntryDraft draft) async {
     await _refreshSession();
+    validateDraft(draft);
     final normalizedTitle = draft.title.trim().isEmpty
         ? 'Untitled'
         : draft.title.trim();
@@ -108,20 +111,25 @@ class VaultService {
 
     final isAudio = draft.dataType == VaultDataType.audio;
     final entryId = _uuid.v4();
-    final audioFilePath =
-        isAudio ? _buildAudioPath(userId: userId, entryId: entryId) : null;
-    final audioDurationSeconds =
-        isAudio ? draft.audioDurationSeconds : null;
-    if (isAudio && (draft.audioFilePath == null || audioDurationSeconds == null)) {
+    final audioFilePath = isAudio
+        ? _buildAudioPath(userId: userId, entryId: entryId)
+        : null;
+    final audioDurationSeconds = isAudio ? draft.audioDurationSeconds : null;
+    if (isAudio &&
+        (draft.audioFilePath == null || audioDurationSeconds == null)) {
       throw const VaultFailure('Record audio before saving.');
     }
 
     final dataKey = await _cryptoService.generateDataKey();
-    final payloadEncrypted =
-        await _cryptoService.encryptText(draft.plaintext.trim(), dataKey);
-    final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(userId: userId);
-    final deviceWrappingKey =
-        await _deviceSecretService.loadOrCreateDeviceWrappingKey(userId: userId);
+    final payloadEncrypted = await _cryptoService.encryptText(
+      draft.plaintext.trim(),
+      dataKey,
+    );
+    final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(
+      userId: userId,
+    );
+    final deviceWrappingKey = await _deviceSecretService
+        .loadOrCreateDeviceWrappingKey(userId: userId);
 
     final recipientEncrypted = recipient == null
         ? null
@@ -131,19 +139,19 @@ class VaultService {
     final String dataKeyEncrypted;
     if (draft.isZeroKnowledge) {
       final keyBytes = await dataKey.extractBytes();
-      final deviceCipher =
-          await _cryptoService.encryptBytes(keyBytes, deviceWrappingKey);
+      final deviceCipher = await _cryptoService.encryptBytes(
+        keyBytes,
+        deviceWrappingKey,
+      );
       dataKeyEncrypted = jsonEncode({
         'v': 1,
         'server': '',
         'device': deviceCipher,
       });
     } else {
-      dataKeyEncrypted =
-          await _encryptMetadataKey(dataKey, deviceWrappingKey);
+      dataKeyEncrypted = await _encryptMetadataKey(dataKey, deviceWrappingKey);
     }
 
-    var uploadedAudio = false;
     try {
       if (isAudio && draft.audioFilePath != null && audioFilePath != null) {
         await _uploadEncryptedAudio(
@@ -151,40 +159,53 @@ class VaultService {
           storagePath: audioFilePath,
           dataKey: dataKey,
         );
-        uploadedAudio = true;
       }
 
-      await _ensureProfileHmacKey(userId, hmacKey);
-      final signatureMessage =
-          _buildSignatureMessage(payloadEncrypted, recipientEncrypted);
-      final hmacSignature =
-          await _cryptoService.computeHmac(signatureMessage, hmacKey);
+      final signingKey = await _ensureProfileHmacKey(userId, hmacKey);
+      final signatureMessage = _buildSignatureMessage(
+        entryId,
+        draft.actionType,
+        dataKeyEncrypted,
+        payloadEncrypted,
+        recipientEncrypted,
+      );
+      final hmacSignature = await _cryptoService.computeHmac(
+        signatureMessage,
+        hmacKey,
+      );
 
-      final inserted = await _client.from('vault_entries').insert({
-        'id': entryId,
-        'user_id': userId,
-        'title': normalizedTitle,
-        'action_type': draft.actionType.value,
-        'data_type': draft.dataType.value,
-        'status': VaultStatus.active.value,
-        'payload_encrypted': payloadEncrypted,
-        'recipient_email_encrypted': recipientEncrypted,
-        'data_key_encrypted': dataKeyEncrypted,
-        'hmac_signature': hmacSignature,
-        'audio_file_path': audioFilePath,
-        'audio_duration_seconds': audioDurationSeconds,
-        'is_zero_knowledge': draft.isZeroKnowledge,
-        'entry_mode': draft.entryMode,
-        if (draft.scheduledAt != null)
-          'scheduled_at': draft.scheduledAt!.toUtc().toIso8601String(),
-        if (draft.scheduledAt != null && draft.entryMode != 'recurring')
-          'grace_until': draft.scheduledAt!.toUtc()
-              .add(const Duration(days: 30)).toIso8601String(),
-      }).select().single();
+      final inserted = await _client
+          .from('vault_entries')
+          .insert({
+            'id': entryId,
+            'user_id': userId,
+            'title': normalizedTitle,
+            'action_type': draft.actionType.value,
+            'data_type': draft.dataType.value,
+            'status': VaultStatus.active.value,
+            'payload_encrypted': payloadEncrypted,
+            'recipient_email_encrypted': recipientEncrypted,
+            'data_key_encrypted': dataKeyEncrypted,
+            'hmac_signature': 'v2:$hmacSignature',
+            'signing_key_encrypted': signingKey,
+            'audio_file_path': audioFilePath,
+            'audio_duration_seconds': audioDurationSeconds,
+            'is_zero_knowledge': draft.isZeroKnowledge,
+            'entry_mode': draft.entryMode,
+            if (draft.scheduledAt != null)
+              'scheduled_at': draft.scheduledAt!.toUtc().toIso8601String(),
+            if (draft.scheduledAt != null && draft.entryMode != 'recurring')
+              'grace_until': draft.scheduledAt!
+                  .toUtc()
+                  .add(const Duration(days: 30))
+                  .toIso8601String(),
+          })
+          .select()
+          .single();
 
       return VaultEntry.fromMap(inserted);
-    } catch (_) {
-      if (uploadedAudio && audioFilePath != null) {
+    } on PostgrestException {
+      if (audioFilePath != null) {
         try {
           await _deleteAudioFile(audioFilePath);
         } catch (_) {}
@@ -193,8 +214,12 @@ class VaultService {
     }
   }
 
-  Future<VaultEntry> updateEntry(VaultEntry entry, VaultEntryDraft draft) async {
+  Future<VaultEntry> updateEntry(
+    VaultEntry entry,
+    VaultEntryDraft draft,
+  ) async {
     await _refreshSession();
+    validateDraft(draft);
     final normalizedTitle = draft.title.trim().isEmpty
         ? 'Untitled'
         : draft.title.trim();
@@ -204,17 +229,23 @@ class VaultService {
     }
 
     final isAudio = draft.dataType == VaultDataType.audio;
+    if (entry.updatedAt == null ||
+        !entry.isEditable ||
+        entry.entryMode != draft.entryMode) {
+      throw const VaultFailure('This entry can no longer be edited.');
+    }
     final wasAudio = entry.dataType == VaultDataType.audio;
     final hasNewAudio = draft.audioFilePath != null;
     final previousAudioPath = entry.audioFilePath;
     String? audioFilePath = entry.audioFilePath;
     int? audioDurationSeconds = entry.audioDurationSeconds;
-    String? uploadedAudioPath;
     var shouldDeletePreviousAudioAfterUpdate = false;
 
-    final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(userId: entry.userId);
-    final deviceWrappingKey =
-        await _deviceSecretService.loadOrCreateDeviceWrappingKey(userId: entry.userId);
+    final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(
+      userId: entry.userId,
+    );
+    final deviceWrappingKey = await _deviceSecretService
+        .loadOrCreateDeviceWrappingKey(userId: entry.userId);
 
     final SecretKey dataKey;
     final String dataKeyEncrypted;
@@ -223,16 +254,20 @@ class VaultService {
         dataKey = await _cryptoService.generateDataKey();
         if (draft.isZeroKnowledge) {
           final keyBytes = await dataKey.extractBytes();
-          final deviceCipher =
-              await _cryptoService.encryptBytes(keyBytes, deviceWrappingKey);
+          final deviceCipher = await _cryptoService.encryptBytes(
+            keyBytes,
+            deviceWrappingKey,
+          );
           dataKeyEncrypted = jsonEncode({
             'v': 1,
             'server': '',
             'device': deviceCipher,
           });
         } else {
-          dataKeyEncrypted =
-              await _encryptMetadataKey(dataKey, deviceWrappingKey);
+          dataKeyEncrypted = await _encryptMetadataKey(
+            dataKey,
+            deviceWrappingKey,
+          );
         }
         final uploadToken = _uuid.v4().replaceAll('-', '');
         audioFilePath = _buildAudioPath(
@@ -248,7 +283,6 @@ class VaultService {
           storagePath: audioFilePath,
           dataKey: dataKey,
         );
-        uploadedAudioPath = audioFilePath;
         shouldDeletePreviousAudioAfterUpdate =
             previousAudioPath != null && previousAudioPath != audioFilePath;
       } else {
@@ -260,21 +294,31 @@ class VaultService {
           hmacKey: hmacKey,
           deviceWrappingKey: deviceWrappingKey,
         );
+        if (entry.isZeroKnowledge != draft.isZeroKnowledge) {
+          throw const VaultFailure(
+            'Record new audio to change how the security key is shared.',
+          );
+        }
         dataKeyEncrypted = entry.dataKeyEncrypted;
       }
     } else {
       dataKey = await _cryptoService.generateDataKey();
       if (draft.isZeroKnowledge) {
         final keyBytes = await dataKey.extractBytes();
-        final deviceCipher =
-            await _cryptoService.encryptBytes(keyBytes, deviceWrappingKey);
+        final deviceCipher = await _cryptoService.encryptBytes(
+          keyBytes,
+          deviceWrappingKey,
+        );
         dataKeyEncrypted = jsonEncode({
           'v': 1,
           'server': '',
           'device': deviceCipher,
         });
       } else {
-        dataKeyEncrypted = await _encryptMetadataKey(dataKey, deviceWrappingKey);
+        dataKeyEncrypted = await _encryptMetadataKey(
+          dataKey,
+          deviceWrappingKey,
+        );
       }
       shouldDeletePreviousAudioAfterUpdate =
           wasAudio && previousAudioPath != null;
@@ -282,17 +326,26 @@ class VaultService {
       audioDurationSeconds = null;
     }
 
-    final payloadEncrypted =
-        await _cryptoService.encryptText(draft.plaintext.trim(), dataKey);
+    final payloadEncrypted = await _cryptoService.encryptText(
+      draft.plaintext.trim(),
+      dataKey,
+    );
     final recipientEncrypted = recipient == null
         ? null
         : await _encryptMetadataText(recipient, deviceWrappingKey);
 
-    await _ensureProfileHmacKey(entry.userId, hmacKey);
-    final signatureMessage =
-        _buildSignatureMessage(payloadEncrypted, recipientEncrypted);
-    final hmacSignature =
-        await _cryptoService.computeHmac(signatureMessage, hmacKey);
+    final signingKey = await _ensureProfileHmacKey(entry.userId, hmacKey);
+    final signatureMessage = _buildSignatureMessage(
+      entry.id,
+      draft.actionType,
+      dataKeyEncrypted,
+      payloadEncrypted,
+      recipientEncrypted,
+    );
+    final hmacSignature = await _cryptoService.computeHmac(
+      signatureMessage,
+      hmacKey,
+    );
 
     try {
       final updated = await _client
@@ -304,19 +357,25 @@ class VaultService {
             'payload_encrypted': payloadEncrypted,
             'recipient_email_encrypted': recipientEncrypted,
             'data_key_encrypted': dataKeyEncrypted,
-            'hmac_signature': hmacSignature,
+            'hmac_signature': 'v2:$hmacSignature',
+            'signing_key_encrypted': signingKey,
             'audio_file_path': audioFilePath,
             'audio_duration_seconds': audioDurationSeconds,
             'is_zero_knowledge': draft.isZeroKnowledge,
             'scheduled_at': draft.scheduledAt?.toUtc().toIso8601String(),
-            'grace_until': (draft.scheduledAt != null && draft.entryMode != 'recurring')
+            'grace_until':
+                (draft.scheduledAt != null && draft.entryMode != 'recurring')
                 ? draft.scheduledAt!
-                    .toUtc()
-                    .add(const Duration(days: 30)).toIso8601String()
+                      .toUtc()
+                      .add(const Duration(days: 30))
+                      .toIso8601String()
                 : null,
             'updated_at': DateTime.now().toUtc().toIso8601String(),
           })
           .eq('id', entry.id)
+          .eq('user_id', entry.userId)
+          .eq('status', VaultStatus.active.value)
+          .eq('updated_at', entry.updatedAt!.toUtc().toIso8601String())
           .select()
           .single();
 
@@ -327,10 +386,12 @@ class VaultService {
       }
 
       return VaultEntry.fromMap(updated);
-    } catch (_) {
-      if (uploadedAudioPath != null) {
+    } on PostgrestException {
+      if (hasNewAudio &&
+          audioFilePath != null &&
+          audioFilePath != previousAudioPath) {
         try {
-          await _deleteAudioFile(uploadedAudioPath);
+          await _deleteAudioFile(audioFilePath);
         } catch (_) {}
       }
       rethrow;
@@ -339,26 +400,17 @@ class VaultService {
 
   Future<void> deleteEntry(VaultEntry entry) async {
     await _refreshSession();
-    await _client.from('vault_entries').delete().eq('id', entry.id);
+    await _client
+        .from('vault_entries')
+        .delete()
+        .eq('id', entry.id)
+        .eq('user_id', entry.userId)
+        .neq('status', VaultStatus.sending.value)
+        .select('id')
+        .single();
     if (entry.dataType == VaultDataType.audio && entry.audioFilePath != null) {
       try {
         await _deleteAudioFile(entry.audioFilePath!);
-      } catch (_) {}
-    }
-  }
-
-  Future<void> deleteAllEntries(String userId) async {
-    await _refreshSession();
-    final entries = await fetchEntries(userId);
-    final audioPaths = entries
-        .where((entry) => entry.dataType == VaultDataType.audio)
-        .map((entry) => entry.audioFilePath)
-        .whereType<String>()
-        .toList();
-    await _client.from('vault_entries').delete().eq('user_id', userId);
-    if (audioPaths.isNotEmpty) {
-      try {
-        await _client.storage.from(_audioBucket).remove(audioPaths);
       } catch (_) {}
     }
   }
@@ -369,38 +421,30 @@ class VaultService {
     if (audioPath == null) {
       throw const VaultFailure('Audio file missing.');
     }
-    final encryptedBytes =
-        await _client.storage.from(_audioBucket).download(audioPath);
-    final encryptedPayload = utf8.decode(encryptedBytes);
-    final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(userId: entry.userId);
-    final deviceWrappingKey =
-        await _deviceSecretService.loadOrCreateDeviceWrappingKey(userId: entry.userId);
+    final encryptedBytes = await _client.storage
+        .from(_audioBucket)
+        .download(audioPath);
+    final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(
+      userId: entry.userId,
+    );
+    final deviceWrappingKey = await _deviceSecretService
+        .loadOrCreateDeviceWrappingKey(userId: entry.userId);
     final dataKey = await _decryptMetadataKey(
       entry.dataKeyEncrypted,
       hmacKey: hmacKey,
       deviceWrappingKey: deviceWrappingKey,
     );
-    final audioBytes = await _cryptoService.decryptBytes(
-      encryptedPayload,
-      dataKey,
+    final audioBytes = await Isolate.run(
+      () => CryptoService().decryptBytes(utf8.decode(encryptedBytes), dataKey),
     );
     final directory = await getTemporaryDirectory();
-    final file = File('${directory.path}/${entry.id}.m4a');
+    final file = File('${directory.path}/afterword_play_${_uuid.v4()}.m4a');
     await file.writeAsBytes(audioBytes, flush: true);
     return file.path;
   }
 
-  Future<void> _ensureProfileHmacKey(
-    String userId,
-    SecretKey hmacKey,
-  ) async {
-    // ALWAYS sync the current local HMAC key to the server profile.
-    // After device change, app reinstall, or secure-storage wipe the local
-    // key may differ from the profile copy.  Writing on every entry
-    // create/update guarantees the server always has the key that was used
-    // for the most recent HMAC signature.  AES-GCM on the server side is
-    // the authoritative tamper check; the HMAC is an advisory integrity
-    // layer that must never block delivery due to stale keys.
+  Future<String> _ensureProfileHmacKey(String userId, SecretKey hmacKey) async {
+    // The DB stores the encrypted signing key alongside each revision.
     final encrypted = await _serverCryptoService.encryptKey(hmacKey);
     await _client
         .from('profiles')
@@ -414,11 +458,12 @@ class VaultService {
         .select('hmac_key_encrypted')
         .eq('id', userId)
         .maybeSingle();
-    if (verify == null || verify['hmac_key_encrypted'] == null) {
+    if (verify == null || verify['hmac_key_encrypted'] != encrypted) {
       throw const VaultFailure(
         'Failed to store encryption key. Please try again.',
       );
     }
+    return encrypted;
   }
 
   Future<String> _encryptMetadataText(
@@ -426,18 +471,15 @@ class VaultService {
     SecretKey deviceWrappingKey,
   ) async {
     final serverCipher = await _serverCryptoService.encryptText(plaintext);
-    final deviceCipher =
-        await _cryptoService.encryptText(plaintext, deviceWrappingKey);
-    return jsonEncode({
-      'v': 1,
-      'server': serverCipher,
-      'device': deviceCipher,
-    });
+    final deviceCipher = await _cryptoService.encryptText(
+      plaintext,
+      deviceWrappingKey,
+    );
+    return jsonEncode({'v': 1, 'server': serverCipher, 'device': deviceCipher});
   }
 
   Future<String> _decryptMetadataText(
-    String encrypted,
-    {
+    String encrypted, {
     required SecretKey hmacKey,
     required SecretKey deviceWrappingKey,
   }) async {
@@ -465,17 +507,15 @@ class VaultService {
   ) async {
     final bytes = await key.extractBytes();
     final serverCipher = await _serverCryptoService.encryptBytes(bytes);
-    final deviceCipher = await _cryptoService.encryptBytes(bytes, deviceWrappingKey);
-    return jsonEncode({
-      'v': 1,
-      'server': serverCipher,
-      'device': deviceCipher,
-    });
+    final deviceCipher = await _cryptoService.encryptBytes(
+      bytes,
+      deviceWrappingKey,
+    );
+    return jsonEncode({'v': 1, 'server': serverCipher, 'device': deviceCipher});
   }
 
   Future<SecretKey> _decryptMetadataKey(
-    String encrypted,
-    {
+    String encrypted, {
     required SecretKey hmacKey,
     required SecretKey deviceWrappingKey,
   }) async {
@@ -488,15 +528,19 @@ class VaultService {
       final serverCipher = envelope['server'];
       if (serverCipher is String && serverCipher.isNotEmpty) {
         final proof = await _cryptoService.computeHmac(serverCipher, hmacKey);
-        final bytes =
-            await _serverCryptoService.decryptBytes(serverCipher, proofB64: proof);
+        final bytes = await _serverCryptoService.decryptBytes(
+          serverCipher,
+          proofB64: proof,
+        );
         return SecretKey(bytes);
       }
     }
 
     final proof = await _cryptoService.computeHmac(encrypted, hmacKey);
-    final bytes =
-        await _serverCryptoService.decryptBytes(encrypted, proofB64: proof);
+    final bytes = await _serverCryptoService.decryptBytes(
+      encrypted,
+      proofB64: proof,
+    );
     return SecretKey(bytes);
   }
 
@@ -513,10 +557,13 @@ class VaultService {
   }
 
   String _buildSignatureMessage(
+    String id,
+    VaultActionType action,
+    String encryptedKey,
     String payloadEncrypted,
     String? recipientEncrypted,
   ) {
-    return '$payloadEncrypted|${recipientEncrypted ?? ''}';
+    return 'v2|$id|${action.value}|$encryptedKey|$payloadEncrypted|${recipientEncrypted ?? ''}';
   }
 
   String _buildAudioPath({required String userId, required String entryId}) {
@@ -529,14 +576,18 @@ class VaultService {
     required SecretKey dataKey,
   }) async {
     await _refreshSession();
-    final bytes = await File(sourceFilePath).readAsBytes();
-    final encrypted = await _cryptoService.encryptBytes(bytes, dataKey);
-    final encryptedBytes = utf8.encode(encrypted);
-    await _client.storage.from(_audioBucket).uploadBinary(
+    final encryptedBytes = await Isolate.run(() async {
+      final bytes = await File(sourceFilePath).readAsBytes();
+      final encrypted = await CryptoService().encryptBytes(bytes, dataKey);
+      return utf8.encode(encrypted);
+    });
+    await _client.storage
+        .from(_audioBucket)
+        .uploadBinary(
           storagePath,
           encryptedBytes,
           fileOptions: const FileOptions(
-            upsert: true,
+            upsert: false,
             contentType: 'application/octet-stream',
           ),
         );
@@ -545,6 +596,26 @@ class VaultService {
   Future<void> _deleteAudioFile(String path) async {
     await _refreshSession();
     await _client.storage.from(_audioBucket).remove([path]);
+  }
+
+  static void validateDraft(VaultEntryDraft draft) {
+    if (draft.entryMode == 'recurring' &&
+        (draft.scheduledAt == null ||
+            draft.isZeroKnowledge ||
+            draft.actionType != VaultActionType.send)) {
+      throw const VaultFailure(
+        'Forever Letters need a delivery date and a shared key.',
+      );
+    }
+    if (draft.actionType == VaultActionType.send) {
+      final address = draft.recipientEmail?.trim() ?? '';
+      if (address.length > 254 ||
+          !RegExp(
+            r'^[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+$',
+          ).hasMatch(address)) {
+        throw const VaultFailure('Enter one valid recipient email address.');
+      }
+    }
   }
 
   String? _normalizeRecipient(VaultEntryDraft draft) {
@@ -558,10 +629,10 @@ class VaultService {
   /// Get the raw base64 security key for a ZK entry so the user can copy it.
   Future<String> getSecurityKeyBase64(VaultEntry entry) async {
     final hmacKey = await _deviceSecretService.loadOrCreateHmacKey(
-        userId: entry.userId);
-    final deviceWrappingKey =
-        await _deviceSecretService.loadOrCreateDeviceWrappingKey(
-            userId: entry.userId);
+      userId: entry.userId,
+    );
+    final deviceWrappingKey = await _deviceSecretService
+        .loadOrCreateDeviceWrappingKey(userId: entry.userId);
     final dataKey = await _decryptMetadataKey(
       entry.dataKeyEncrypted,
       hmacKey: hmacKey,

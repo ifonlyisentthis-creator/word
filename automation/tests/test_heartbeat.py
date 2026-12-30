@@ -1,3 +1,4 @@
+import json
 import sys
 import types
 import unittest
@@ -148,6 +149,16 @@ class _MinimalClient:
         self.profiles = _ProfilesQuery()
         self._vault_entries = _VaultEntriesQuery()
 
+    def rpc(self, name, params):
+        if name != "heartbeat_downgrade" or not params["p_version"]:
+            raise AssertionError("Expected a guarded downgrade")
+        self.downgrade = params
+        # Simulate the server-side transaction for notification tests.
+        self.profiles.update({"timer_days": 30, "selected_theme": None,
+                              "selected_soul_fire": None,
+                              "downgrade_email_pending": params["p_notify"]})
+        return types.SimpleNamespace(execute=lambda: types.SimpleNamespace(data=True))
+
     def table(self, table_name: str):
         if table_name == "profiles":
             return self.profiles
@@ -189,6 +200,7 @@ class HeartbeatTests(unittest.TestCase):
         state = heartbeat.build_timer_state(last_check_in, 7, now)
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "subscription_status": "premium",
             "push_33_sent_at": None,
         }
@@ -201,6 +213,7 @@ class HeartbeatTests(unittest.TestCase):
         state = heartbeat.build_timer_state(last_check_in, 7, now)
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "subscription_status": "premium",
             "push_33_sent_at": None,
         }
@@ -213,14 +226,17 @@ class HeartbeatTests(unittest.TestCase):
         state = heartbeat.build_timer_state(last_check_in, 7, now)
 
         paid_profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "subscription_status": "pro",
             "warning_sent_at": None,
         }
         free_profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "subscription_status": "free",
             "warning_sent_at": None,
         }
         already_sent_profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "subscription_status": "pro",
             "warning_sent_at": (last_check_in + timedelta(days=2)).isoformat(),
         }
@@ -243,6 +259,7 @@ class HeartbeatTests(unittest.TestCase):
         now = datetime(2026, 2, 7, 10, 0, tzinfo=timezone.utc)
         client = object()
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-1",
             "sender_name": "Alice",
             "hmac_key_encrypted": "enc-hmac",
@@ -274,7 +291,7 @@ class HeartbeatTests(unittest.TestCase):
             patch.object(heartbeat, "compute_hmac_signature", return_value="sig-1"),
             patch.object(heartbeat, "build_unlock_email_payload", return_value={"mock": True}) as mock_build,
             patch.object(heartbeat, "_post_json_with_retries", return_value=_DummyResponse(200, '{"data": [{"id": "r1"}]}')) as mock_post,
-            patch.object(heartbeat, "mark_entry_sent", return_value=True) as mock_mark_sent,
+            patch.object(heartbeat, "mark_entries_complete", return_value=True) as mock_mark_sent,
             patch.object(heartbeat, "send_executed_push", return_value=True),
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -293,11 +310,13 @@ class HeartbeatTests(unittest.TestCase):
         self.assertEqual(input_send_count, 1)
         mock_build.assert_called_once()
         mock_post.assert_called_once()
-        mock_mark_sent.assert_called_once_with(client, "entry-1", now)
+        mock_mark_sent.assert_called_once()
+        self.assertEqual(mock_mark_sent.call_args.args[1:3], ("user-1", ["entry-1"]))
 
     def test_process_expired_entries_destroy_path_deletes_without_grace_flag(self):
         now = datetime(2026, 2, 7, 10, 0, tzinfo=timezone.utc)
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-2",
             "sender_name": "Alice",
             "hmac_key_encrypted": None,
@@ -307,12 +326,15 @@ class HeartbeatTests(unittest.TestCase):
                 "id": "entry-destroy",
                 "action_type": "destroy",
                 "title": "Temporary Note",
+                "signing_key_encrypted": "key", "payload_encrypted": "p", "hmac_signature": "sig",
             }
         ]
 
         with (
             patch.object(heartbeat, "claim_entry_for_sending", return_value=True),
-            patch.object(heartbeat, "delete_entry") as mock_delete_entry,
+            patch.object(heartbeat, "decrypt_with_server_secret", return_value=b"h"*32),
+            patch.object(heartbeat, "compute_hmac_signature", return_value="sig"),
+            patch.object(heartbeat, "mark_entries_complete") as mock_delete_entry,
             patch.object(heartbeat, "send_executed_push", return_value=True),
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -330,12 +352,13 @@ class HeartbeatTests(unittest.TestCase):
         self.assertFalse(had_send)
         self.assertEqual(input_send_count, 0)
         mock_delete_entry.assert_called_once()
+        self.assertEqual(mock_delete_entry.call_args.args[4], "destroy")
 
     def test_send_email_passes_idempotency_key(self):
         with patch.object(
             heartbeat,
             "_post_json_with_retries",
-            return_value=_DummyResponse(200, "ok"),
+            return_value=_DummyResponse(200, '{"id":"ok"}'),
         ) as mocked_post:
             heartbeat.send_email(
                 api_key="rk_test",
@@ -447,6 +470,7 @@ class HeartbeatTests(unittest.TestCase):
         deleted_entries = []
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-123",
             "email": None,
             "sender_name": "Afterword",
@@ -462,7 +486,7 @@ class HeartbeatTests(unittest.TestCase):
             }
         ]
 
-        with patch.object(heartbeat, "delete_entry", side_effect=lambda _c, e: deleted_entries.append(e["id"])):
+        with patch.object(heartbeat, "mark_entries_complete", side_effect=lambda _c, e: deleted_entries.append(e["id"])):
             reverted = heartbeat.handle_subscription_downgrade(
                 client=client,
                 profile=profile,
@@ -473,7 +497,8 @@ class HeartbeatTests(unittest.TestCase):
             )
 
         self.assertTrue(reverted)
-        self.assertEqual(deleted_entries, ["entry-1"])
+        self.assertEqual(client.downgrade["p_user"], profile["id"])
+        self.assertEqual(deleted_entries, [])  # Deletion belongs to the SQL transaction.
         self.assertEqual(client.profiles.updated_payload["timer_days"], 30)
         self.assertIsNone(client.profiles.updated_payload["selected_theme"])
         self.assertIsNone(client.profiles.updated_payload["selected_soul_fire"])
@@ -500,6 +525,7 @@ class HeartbeatTests(unittest.TestCase):
 
         client = _TrackingClient()
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-456",
             "email": "user@example.com",
             "sender_name": "Alice",
@@ -509,7 +535,7 @@ class HeartbeatTests(unittest.TestCase):
         }
 
         with (
-            patch.object(heartbeat, "delete_entry"),
+            patch.object(heartbeat, "mark_entries_complete"),
             patch.object(heartbeat, "send_email"),
         ):
             reverted = heartbeat.handle_subscription_downgrade(
@@ -546,6 +572,7 @@ class HeartbeatTests(unittest.TestCase):
 
         client = _TrackingClient()
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-789",
             "email": "user@example.com",
             "sender_name": "Bob",
@@ -555,7 +582,7 @@ class HeartbeatTests(unittest.TestCase):
         }
 
         with (
-            patch.object(heartbeat, "delete_entry"),
+            patch.object(heartbeat, "mark_entries_complete"),
             patch.object(heartbeat, "send_email"),  # succeeds (no exception)
         ):
             heartbeat.handle_subscription_downgrade(
@@ -593,6 +620,7 @@ class HeartbeatTests(unittest.TestCase):
 
         client = _TrackingClient()
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-fail",
             "email": "user@example.com",
             "sender_name": "Carol",
@@ -602,7 +630,7 @@ class HeartbeatTests(unittest.TestCase):
         }
 
         with (
-            patch.object(heartbeat, "delete_entry"),
+            patch.object(heartbeat, "mark_entries_complete"),
             patch.object(heartbeat, "send_email", side_effect=RuntimeError("Resend 500")),
         ):
             reverted = heartbeat.handle_subscription_downgrade(
@@ -641,6 +669,7 @@ class HeartbeatTests(unittest.TestCase):
 
         client = _TrackingClient()
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-retry",
             "email": "user@example.com",
             "sender_name": "Dan",
@@ -672,6 +701,7 @@ class HeartbeatTests(unittest.TestCase):
         """Free user with no indicators and no pending flag → skip entirely."""
         client = _MinimalClient()
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-free",
             "email": "user@example.com",
             "sender_name": "Eve",
@@ -731,7 +761,7 @@ class HeartbeatTests(unittest.TestCase):
                             "Different HMAC keys must produce different signatures")
 
     def test_process_expired_entries_hmac_mismatch_with_bad_recipient_still_preserved(self):
-        """HMAC mismatch alone does NOT block delivery (soft warning). Entry is preserved
+        """A mismatched signature blocks delivery. The entry is preserved
         here because the mocked recipient decryption returns invalid email format."""
         now = datetime(2026, 2, 7, 10, 0, tzinfo=timezone.utc)
         entries = [
@@ -746,6 +776,7 @@ class HeartbeatTests(unittest.TestCase):
             }
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-x",
             "sender_name": "Alice",
             "hmac_key_encrypted": "enc-hmac",
@@ -756,7 +787,7 @@ class HeartbeatTests(unittest.TestCase):
             patch.object(heartbeat, "decrypt_with_server_secret", return_value=b"h" * 32),
             patch.object(heartbeat, "compute_hmac_signature", return_value="CORRECT_SIGNATURE"),
             patch.object(heartbeat, "release_entry_lock") as mock_release,
-            patch.object(heartbeat, "delete_entry") as mock_delete,
+            patch.object(heartbeat, "mark_entries_complete") as mock_delete,
             patch.object(heartbeat, "_post_json_with_retries") as mock_post,
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -786,6 +817,7 @@ class HeartbeatTests(unittest.TestCase):
             }
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-y",
             "sender_name": "Bob",
             "hmac_key_encrypted": "enc-hmac",
@@ -796,7 +828,7 @@ class HeartbeatTests(unittest.TestCase):
             patch.object(heartbeat, "decrypt_with_server_secret", return_value=b"h" * 32),
             patch.object(heartbeat, "compute_hmac_signature", return_value="sig"),
             patch.object(heartbeat, "release_entry_lock") as mock_release,
-            patch.object(heartbeat, "delete_entry") as mock_delete,
+            patch.object(heartbeat, "mark_entries_complete") as mock_delete,
             patch.object(heartbeat, "_post_json_with_retries") as mock_post,
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -866,7 +898,7 @@ class HeartbeatTests(unittest.TestCase):
 
         with (
             patch.object(heartbeat, "claim_entry_for_sending", return_value=False),
-            patch.object(heartbeat, "delete_entry") as mock_del,
+            patch.object(heartbeat, "mark_entries_complete") as mock_del,
             patch.object(heartbeat, "send_batch_emails") as mock_batch,
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -894,10 +926,12 @@ class HeartbeatTests(unittest.TestCase):
              "data_key_encrypted": "dk", "hmac_signature": "sig"}
             for i in range(6)
         ] + [
-            {"id": f"destroy-{i}", "action_type": "destroy", "title": f"Destroy {i}"}
+            {"id": f"destroy-{i}", "action_type": "destroy", "title": f"Destroy {i}",
+             "signing_key_encrypted": "key", "payload_encrypted":"p","hmac_signature":"sig"}
             for i in range(3)
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-hybrid",
             "sender_name": "Alice",
             "hmac_key_encrypted": None,  # <-- THE BUG TRIGGER
@@ -907,10 +941,12 @@ class HeartbeatTests(unittest.TestCase):
 
         with (
             patch.object(heartbeat, "claim_entry_for_sending", return_value=True),
-            patch.object(heartbeat, "delete_entry",
-                         side_effect=lambda _c, e: deleted_ids.append(e["id"])),
+            patch.object(heartbeat, "decrypt_with_server_secret", return_value=b"h"*32),
+            patch.object(heartbeat, "compute_hmac_signature", return_value="sig"),
+            patch.object(heartbeat, "mark_entries_complete",
+                         side_effect=lambda c,u,ids,t,k,y: deleted_ids.extend(ids) if k=="destroy" else None),
             patch.object(heartbeat, "release_entry_lock",
-                         side_effect=lambda _c, eid: released_ids.append(eid)),
+                         side_effect=lambda _c, eid, token: released_ids.append(eid)),
             patch.object(heartbeat, "_post_json_with_retries") as mock_post,
             patch.object(heartbeat, "send_executed_push", return_value=True),
         ):
@@ -940,9 +976,10 @@ class HeartbeatTests(unittest.TestCase):
             {"id": "s2", "action_type": "send", "title": "Send 2",
              "payload_encrypted": "p2", "recipient_email_encrypted": "r2",
              "data_key_encrypted": "dk2", "hmac_signature": "sig2"},
-            {"id": "d1", "action_type": "destroy", "title": "Destroy 1"},
+            {"id": "d1", "action_type": "destroy", "title": "Destroy 1", "payload_encrypted": "p", "hmac_signature": "sig"},
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-mixed",
             "sender_name": "Bob",
             "hmac_key_encrypted": "enc-hmac",
@@ -957,13 +994,12 @@ class HeartbeatTests(unittest.TestCase):
                                       b"ben2@x.com", b"k" * 32]),
             patch.object(heartbeat, "compute_hmac_signature",
                          side_effect=lambda msg, key: {
-                             "p1|r1": "sig1", "p2|r2": "sig2",
+                             "p1|r1": "sig1", "p2|r2": "sig2", "p|": "sig",
                          }.get(msg, "nomatch")),
             patch.object(heartbeat, "build_unlock_email_payload", return_value={"mock": True}),
             patch.object(heartbeat, "_post_json_with_retries", return_value=_DummyResponse(200, '{"data": [{"id": "r1"}, {"id": "r2"}]}')) as mock_post,
-            patch.object(heartbeat, "mark_entry_sent", return_value=True),
-            patch.object(heartbeat, "delete_entry",
-                         side_effect=lambda _c, e: deleted_ids.append(e["id"])),
+            patch.object(heartbeat, "mark_entries_complete",
+                         side_effect=lambda c,u,ids,t,k,y: deleted_ids.extend(ids) if k=="destroy" else None),
             patch.object(heartbeat, "send_executed_push", return_value=True),
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -978,10 +1014,7 @@ class HeartbeatTests(unittest.TestCase):
         mock_post.assert_called_once()  # Single batch call for both send entries
         self.assertEqual(len(mock_post.call_args.kwargs["payload"]), 2)  # 2 payloads in batch
 
-    def test_hmac_mismatch_does_not_block_delivery_when_decryption_succeeds(self):
-        """THE FIX: HMAC mismatch (key rotation) must NOT block delivery.
-        When AES-GCM decryption succeeds, the data is intact — HMAC mismatch
-        is just a stale key, not tampering. Entries must be delivered."""
+    def test_hmac_mismatch_preserves_entry_even_if_metadata_decrypts(self):
         now = datetime(2026, 2, 7, 10, 0, tzinfo=timezone.utc)
         entries = [
             {"id": "rotated-1", "action_type": "send", "title": "Key Rotated Entry",
@@ -989,6 +1022,7 @@ class HeartbeatTests(unittest.TestCase):
              "data_key_encrypted": "dk1", "hmac_signature": "OLD_STALE_SIG"},
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-rotated",
             "sender_name": "Alice",
             "hmac_key_encrypted": "enc-hmac",
@@ -1005,8 +1039,7 @@ class HeartbeatTests(unittest.TestCase):
             patch.object(heartbeat, "build_unlock_email_payload", return_value={"mock": True}),
             patch.object(heartbeat, "_post_json_with_retries",
                          return_value=_DummyResponse(200, '{"data": [{"id": "r1"}]}')),
-            patch.object(heartbeat, "mark_entry_sent", return_value=True),
-            patch.object(heartbeat, "delete_entry") as mock_delete,
+            patch.object(heartbeat, "mark_entries_complete") as mock_delete,
             patch.object(heartbeat, "release_entry_lock") as mock_release,
             patch.object(heartbeat, "send_executed_push", return_value=True),
         ):
@@ -1016,12 +1049,10 @@ class HeartbeatTests(unittest.TestCase):
                 viewer_base_url="https://v.x", fcm_ctx=None, now=now,
             )
 
-        # Entry MUST be delivered despite HMAC mismatch
-        self.assertTrue(had_send, "HMAC mismatch must NOT block delivery when decryption succeeds")
+        self.assertFalse(had_send)
         self.assertEqual(input_send_count, 1)
         mock_delete.assert_not_called()
-        # release_entry_lock should NOT be called (entry was sent successfully)
-        mock_release.assert_not_called()
+        mock_release.assert_called_once()
 
     def test_null_hmac_key_sends_zero_preserves_all(self):
         """When hmac_key_encrypted is None, ALL send entries must be preserved."""
@@ -1038,8 +1069,8 @@ class HeartbeatTests(unittest.TestCase):
         with (
             patch.object(heartbeat, "claim_entry_for_sending", return_value=True),
             patch.object(heartbeat, "release_entry_lock",
-                         side_effect=lambda _c, eid: released_ids.append(eid)),
-            patch.object(heartbeat, "delete_entry") as mock_delete,
+                         side_effect=lambda _c, eid, token: released_ids.append(eid)),
+            patch.object(heartbeat, "mark_entries_complete") as mock_delete,
             patch.object(heartbeat, "_post_json_with_retries") as mock_post,
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -1079,6 +1110,7 @@ class HeartbeatTests(unittest.TestCase):
             }
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-dec",
             "sender_name": "Alice",
             "hmac_key_encrypted": "enc-hmac",
@@ -1099,7 +1131,7 @@ class HeartbeatTests(unittest.TestCase):
                          side_effect=_decrypt_side_effect),
             patch.object(heartbeat, "compute_hmac_signature", return_value="sig"),
             patch.object(heartbeat, "release_entry_lock") as mock_release,
-            patch.object(heartbeat, "delete_entry") as mock_delete,
+            patch.object(heartbeat, "mark_entries_complete") as mock_delete,
             patch.object(heartbeat, "_post_json_with_retries") as mock_post,
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -1129,6 +1161,7 @@ class HeartbeatTests(unittest.TestCase):
             }
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-dk",
             "sender_name": "Alice",
             "hmac_key_encrypted": "enc-hmac",
@@ -1151,7 +1184,7 @@ class HeartbeatTests(unittest.TestCase):
                          side_effect=_decrypt_side_effect),
             patch.object(heartbeat, "compute_hmac_signature", return_value="sig"),
             patch.object(heartbeat, "release_entry_lock") as mock_release,
-            patch.object(heartbeat, "delete_entry") as mock_delete,
+            patch.object(heartbeat, "mark_entries_complete") as mock_delete,
             patch.object(heartbeat, "_post_json_with_retries") as mock_post,
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -1176,6 +1209,7 @@ class HeartbeatTests(unittest.TestCase):
             for i in range(4)
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-multi",
             "sender_name": "Alice",
             "hmac_key_encrypted": "enc-hmac",
@@ -1212,8 +1246,8 @@ class HeartbeatTests(unittest.TestCase):
                          }.get(msg, "nomatch")),
             patch.object(heartbeat, "build_unlock_email_payload", side_effect=_track_build),
             patch.object(heartbeat, "_post_json_with_retries",
-                         return_value=_DummyResponse(200, '{"data": []}')) as mock_post,
-            patch.object(heartbeat, "mark_entry_sent", return_value=True),
+                         return_value=_DummyResponse(200, json.dumps({"data": [{"id": str(i)} for i in range(4)]}))) as mock_post,
+            patch.object(heartbeat, "mark_entries_complete", return_value=True),
             patch.object(heartbeat, "send_executed_push", return_value=True),
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -1239,6 +1273,7 @@ class HeartbeatTests(unittest.TestCase):
             for i in range(3)
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-bfail",
             "sender_name": "Alice",
             "hmac_key_encrypted": "enc-hmac",
@@ -1270,8 +1305,8 @@ class HeartbeatTests(unittest.TestCase):
             patch.object(heartbeat, "_post_json_with_retries",
                          return_value=_DummyResponse(429, '{"message": "rate limited"}')),
             patch.object(heartbeat, "release_entry_lock",
-                         side_effect=lambda _c, eid: released_ids.append(eid)),
-            patch.object(heartbeat, "mark_entry_sent") as mock_mark,
+                         side_effect=lambda _c, eid, token: released_ids.append(eid)),
+            patch.object(heartbeat, "mark_entries_complete") as mock_mark,
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
                 client=object(), profile=profile, entries=entries,
@@ -1292,7 +1327,7 @@ class HeartbeatTests(unittest.TestCase):
 
         def _mock_post(url, *, headers, payload, idempotency_key=None, timeout=30):
             call_payloads.append((len(payload), idempotency_key))
-            return _DummyResponse(200, '{"data": []}')
+            return _DummyResponse(200, json.dumps({"data": [{"id": str(i)} for i in range(len(payload))]}))
 
         with patch.object(heartbeat, "_post_json_with_retries", side_effect=_mock_post):
             heartbeat.send_batch_emails("key", [{"mock": i} for i in range(250)],
@@ -1314,7 +1349,7 @@ class HeartbeatTests(unittest.TestCase):
 
         def _mock_post(url, *, headers, payload, idempotency_key=None, timeout=30):
             call_keys.append(idempotency_key)
-            return _DummyResponse(200, '{"data": []}')
+            return _DummyResponse(200, json.dumps({"data": [{"id": str(i)} for i in range(len(payload))]}))
 
         with patch.object(heartbeat, "_post_json_with_retries", side_effect=_mock_post):
             heartbeat.send_batch_emails("key", [{"mock": i} for i in range(50)],
@@ -1323,176 +1358,29 @@ class HeartbeatTests(unittest.TestCase):
         self.assertEqual(len(call_keys), 1)
         self.assertEqual(call_keys[0], "batch-small")  # No suffix
 
-    def test_cleanup_sent_entries_grace_expired_no_entries(self):
-        """Grace expired + zero entries → profile reset to fresh active."""
-        update_payloads = []
-        profile_select_calls = {"n": 0}
+    def test_cleanup_batches_until_drained(self):
+        from unittest.mock import Mock
+        client = Mock()
+        client.rpc.return_value.execute.side_effect = [
+            types.SimpleNamespace(data=500), types.SimpleNamespace(data=3)]
+        heartbeat._reset_metrics()
+        heartbeat.cleanup_sent_entries(client)
+        self.assertEqual(heartbeat._metrics["entries_cleaned_up"], 503)
+        client.rpc.assert_called_with("heartbeat_cleanup_sent", {})
 
-        class _Q:
-            def __init__(self, *, data=None, count=0):
-                self._data = data or []
-                self._count = count
-            def select(self, *a, **kw): return self
-            def eq(self, *a, **kw): return self
-            def neq(self, *a, **kw): return self
-            def in_(self, *a, **kw): return self
-            def lte(self, *a, **kw): return self
-            def gt(self, *a, **kw): return self
-            def order(self, *a, **kw): return self
-            def limit(self, *a, **kw): return self
-            def insert(self, *a, **kw): return self
-            def update(self, payload):
-                update_payloads.append(payload)
-                return self
-            def execute(self):
-                return types.SimpleNamespace(data=self._data, count=self._count)
+    def test_cleanup_invalid_results_fail_closed(self):
+        from unittest.mock import Mock
+        client = Mock()
+        client.rpc.return_value.execute.return_value.data = None
+        with self.assertRaises(RuntimeError):
+            heartbeat.cleanup_sent_entries(client)
 
-        class _Client:
-            def table(self_inner, name):
-                if name == "profiles":
-                    profile_select_calls["n"] += 1
-                    if profile_select_calls["n"] == 1:
-                        return _Q(data=[{"id": "user-1", "sender_name": "Alice", "timer_days": 30}])
-                    return _Q()
-                if name == "vault_entries":
-                    return _Q()  # zero entries everywhere
-                if name == "vault_entry_tombstones":
-                    return _Q()
-                return _Q()
-
-        heartbeat.cleanup_sent_entries(_Client())
-
-        # Profile should be reset to fresh active
-        self.assertTrue(any(p.get("status") == "active" and p.get("timer_days") == 30
-                           for p in update_payloads))
-
-    def test_cleanup_sent_entries_grace_expired_with_unprocessed(self):
-        """Grace expired + unprocessed entries → re-activate with expired timer."""
-        update_payloads = []
-        profile_select_calls = {"n": 0}
-
-        class _Q:
-            def __init__(self, *, data=None, count=0):
-                self._data = data or []
-                self._count = count
-            def select(self, *a, **kw): return self
-            def eq(self, *a, **kw): return self
-            def neq(self, *a, **kw): return self
-            def lte(self, *a, **kw): return self
-            def gt(self, *a, **kw): return self
-            def order(self, *a, **kw): return self
-            def limit(self, *a, **kw): return self
-            def insert(self, *a, **kw): return self
-            def in_(self, *a, **kw):
-                self._is_unprocessed = True
-                return self
-            def update(self, payload):
-                update_payloads.append(payload)
-                return self
-            def execute(self):
-                # If this was an unprocessed query, return count=2
-                if getattr(self, "_is_unprocessed", False):
-                    return types.SimpleNamespace(data=[], count=2)
-                return types.SimpleNamespace(data=self._data, count=self._count)
-
-        class _Client:
-            def table(self_inner, name):
-                if name == "profiles":
-                    profile_select_calls["n"] += 1
-                    if profile_select_calls["n"] == 1:
-                        return _Q(data=[{"id": "user-2", "sender_name": "Bob", "timer_days": 30}])
-                    return _Q()
-                if name == "vault_entries":
-                    return _Q()
-                return _Q()
-
-        heartbeat.cleanup_sent_entries(_Client())
-
-        # Profile should be re-activated with expired timer (Scenario B)
-        self.assertTrue(len(update_payloads) >= 1)
-        self.assertEqual(update_payloads[0]["status"], "active")
-        self.assertIsNone(update_payloads[0]["protocol_executed_at"])
-        self.assertNotIn("timer_days", update_payloads[0])
-        check_in = datetime.fromisoformat(update_payloads[0]["last_check_in"])
-        self.assertTrue(check_in < datetime.now(timezone.utc) - timedelta(days=30))
-
-    def test_cleanup_sent_entries_grace_expired_deletes_sent_immediately(self):
-        """Grace expired + sent entries → tombstone + delete ALL sent entries immediately."""
-        deleted_ids = []
-        tombstone_inserts = []
-        update_payloads = []
-        profile_select_calls = {"n": 0}
-        vault_select_calls = {"n": 0}
-
-        sent_entries = [
-            {"id": "e1", "user_id": "user-3", "audio_file_path": None, "sent_at": "2026-01-01T00:00:00+00:00"},
-            {"id": "e2", "user_id": "user-3", "audio_file_path": None, "sent_at": "2026-01-15T00:00:00+00:00"},
-        ]
-
-        class _Q:
-            def __init__(self, *, data=None, count=0):
-                self._data = data or []
-                self._count = count
-                self._is_unprocessed = False
-            def select(self, *a, **kw): return self
-            def eq(self, *a, **kw): return self
-            def neq(self, *a, **kw): return self
-            def lte(self, *a, **kw): return self
-            def gt(self, *a, **kw): return self
-            def order(self, *a, **kw): return self
-            def limit(self, *a, **kw): return self
-            def in_(self, *a, **kw):
-                self._is_unprocessed = True
-                return self
-            def insert(self, payload):
-                tombstone_inserts.append(payload)
-                return self
-            def update(self, payload):
-                update_payloads.append(payload)
-                return self
-            def execute(self):
-                if self._is_unprocessed:
-                    return types.SimpleNamespace(data=[], count=0)
-                return types.SimpleNamespace(data=self._data, count=self._count)
-
-        class _Client:
-            def table(self_inner, name):
-                if name == "profiles":
-                    profile_select_calls["n"] += 1
-                    if profile_select_calls["n"] == 1:
-                        return _Q(data=[{"id": "user-3", "sender_name": "Carol", "timer_days": 30}])
-                    return _Q()
-                if name == "vault_entries":
-                    vault_select_calls["n"] += 1
-                    # First vault call = unprocessed check (count=0)
-                    # Second vault call = sent entries fetch
-                    # Third vault call = empty (pagination end)
-                    if vault_select_calls["n"] == 1:
-                        return _Q()  # unprocessed = 0
-                    if vault_select_calls["n"] == 2:
-                        return _Q(data=sent_entries)
-                    return _Q()
-                if name == "vault_entry_tombstones":
-                    return _Q()
-                return _Q()
-
-        def _mock_delete(client, entry):
-            deleted_ids.append(entry["id"])
-
-        with patch.object(heartbeat, "delete_entry", side_effect=_mock_delete):
-            heartbeat.cleanup_sent_entries(_Client())
-
-        # Both entries should be tombstoned
-        self.assertEqual(len(tombstone_inserts), 2)
-        # Both entries should be deleted
-        self.assertEqual(sorted(deleted_ids), ["e1", "e2"])
-        # Profile should be reset to fresh
-        reset_update = [p for p in update_payloads if p.get("status") == "active"]
-        self.assertTrue(len(reset_update) >= 1)
-        self.assertEqual(reset_update[0]["timer_days"], 30)
-
-
-    # ── Subscription downgrade edge-case tests ──
+    def test_cleanup_empty_stops(self):
+        from unittest.mock import Mock
+        client = Mock()
+        client.rpc.return_value.execute.return_value.data = 0
+        heartbeat.cleanup_sent_entries(client)
+        client.rpc.assert_called_once()
 
     def test_downgrade_short_timer_below_30_detected(self):
         """timer_days=7 (below free default of 30) IS a premium feature.
@@ -1517,6 +1405,7 @@ class HeartbeatTests(unittest.TestCase):
 
         client = _TrackingClient()
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-short-timer",
             "email": "short@example.com",
             "sender_name": "ShortTimer",
@@ -1547,6 +1436,7 @@ class HeartbeatTests(unittest.TestCase):
         sent_emails = []
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-14d",
             "email": "t14@example.com",
             "sender_name": "Timer14",
@@ -1573,6 +1463,7 @@ class HeartbeatTests(unittest.TestCase):
         sent_emails = []
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-pro-audio",
             "email": "pro@example.com",
             "sender_name": "ProUser",
@@ -1586,7 +1477,7 @@ class HeartbeatTests(unittest.TestCase):
         ]
 
         with (
-            patch.object(heartbeat, "delete_entry",
+            patch.object(heartbeat, "mark_entries_complete",
                          side_effect=lambda _c, e: deleted_entries.append(e["id"])),
             patch.object(heartbeat, "send_email",
                          side_effect=lambda *a, **kw: sent_emails.append(kw)),
@@ -1598,7 +1489,8 @@ class HeartbeatTests(unittest.TestCase):
             )
 
         self.assertTrue(reverted)
-        self.assertEqual(deleted_entries, ["audio-1"])
+        self.assertEqual(client.downgrade["p_user"], profile["id"])
+        self.assertEqual(deleted_entries, [])  # Deletion belongs to the SQL transaction.
         self.assertEqual(len(sent_emails), 1)
 
     def test_downgrade_audio_only_no_pro_indicators_still_detected(self):
@@ -1608,6 +1500,7 @@ class HeartbeatTests(unittest.TestCase):
         sent_emails = []
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-audio-only",
             "email": "audio@example.com",
             "sender_name": "AudioOnly",
@@ -1620,7 +1513,7 @@ class HeartbeatTests(unittest.TestCase):
         ]
 
         with (
-            patch.object(heartbeat, "delete_entry",
+            patch.object(heartbeat, "mark_entries_complete",
                          side_effect=lambda _c, e: deleted_entries.append(e["id"])),
             patch.object(heartbeat, "send_email",
                          side_effect=lambda *a, **kw: sent_emails.append(kw)),
@@ -1632,7 +1525,8 @@ class HeartbeatTests(unittest.TestCase):
             )
 
         self.assertTrue(reverted)
-        self.assertEqual(deleted_entries, ["a1"])
+        self.assertEqual(client.downgrade["p_user"], profile["id"])
+        self.assertEqual(deleted_entries, [])  # Deletion belongs to the SQL transaction.
         self.assertEqual(len(sent_emails), 1)
 
     def test_downgrade_timer_only_no_audio_no_audio_deleted(self):
@@ -1658,6 +1552,7 @@ class HeartbeatTests(unittest.TestCase):
 
         client = _TrackingClient()
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-timer-only",
             "email": "timer@example.com",
             "sender_name": "TimerOnly",
@@ -1670,7 +1565,7 @@ class HeartbeatTests(unittest.TestCase):
         ]
 
         with (
-            patch.object(heartbeat, "delete_entry",
+            patch.object(heartbeat, "mark_entries_complete",
                          side_effect=lambda _c, e: deleted_entries.append(e["id"])),
             patch.object(heartbeat, "send_email",
                          side_effect=lambda *a, **kw: sent_emails.append(kw)),
@@ -1692,6 +1587,7 @@ class HeartbeatTests(unittest.TestCase):
         client = _MinimalClient()
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-already-free",
             "email": "free@example.com",
             "sender_name": "Free",
@@ -1718,6 +1614,7 @@ class HeartbeatTests(unittest.TestCase):
         sent_emails = []
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-email-check",
             "email": "check@example.com",
             "sender_name": "EmailCheck",
@@ -1730,7 +1627,7 @@ class HeartbeatTests(unittest.TestCase):
         ]
 
         with (
-            patch.object(heartbeat, "delete_entry", side_effect=lambda _c, e: None),
+            patch.object(heartbeat, "mark_entries_complete", side_effect=lambda _c, e: None),
             patch.object(heartbeat, "send_email",
                          side_effect=lambda *args, **kwargs: sent_emails.append(args)),
         ):
@@ -1756,6 +1653,7 @@ class HeartbeatTests(unittest.TestCase):
         sent_emails = []
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-no-audio-email",
             "email": "noaudio@example.com",
             "sender_name": "NoAudio",
@@ -1788,6 +1686,7 @@ class HeartbeatTests(unittest.TestCase):
         sent_emails = []
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-theme-only",
             "email": "theme@example.com",
             "sender_name": "ThemeOnly",
@@ -1818,6 +1717,7 @@ class HeartbeatTests(unittest.TestCase):
 
         now = datetime(2026, 3, 15, 10, 30, tzinfo=timezone.utc)
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-idemp",
             "email": "idemp@example.com",
             "sender_name": "Idemp",
@@ -1847,6 +1747,7 @@ class HeartbeatTests(unittest.TestCase):
 
         # This is what the profile looks like AFTER the first downgrade run
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-second-run",
             "email": "second@example.com",
             "sender_name": "Second",
@@ -1875,6 +1776,7 @@ class HeartbeatTests(unittest.TestCase):
         sent_emails = []
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-no-email",
             "email": None,
             "sender_name": "NoEmail",
@@ -1887,7 +1789,7 @@ class HeartbeatTests(unittest.TestCase):
         ]
 
         with (
-            patch.object(heartbeat, "delete_entry",
+            patch.object(heartbeat, "mark_entries_complete",
                          side_effect=lambda _c, e: deleted_entries.append(e["id"])),
             patch.object(heartbeat, "send_email",
                          side_effect=lambda *a, **kw: sent_emails.append(kw)),
@@ -1899,7 +1801,8 @@ class HeartbeatTests(unittest.TestCase):
             )
 
         self.assertTrue(reverted)
-        self.assertEqual(deleted_entries, ["a1"])
+        self.assertEqual(client.downgrade["p_user"], profile["id"])
+        self.assertEqual(deleted_entries, [])  # Deletion belongs to the SQL transaction.
         self.assertEqual(len(sent_emails), 0)
 
     def test_downgrade_multiple_audio_entries_all_deleted(self):
@@ -1925,6 +1828,7 @@ class HeartbeatTests(unittest.TestCase):
 
         client = _TrackingClient()
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-multi-audio",
             "email": "multi@example.com",
             "sender_name": "MultiAudio",
@@ -1940,7 +1844,7 @@ class HeartbeatTests(unittest.TestCase):
         ]
 
         with (
-            patch.object(heartbeat, "delete_entry",
+            patch.object(heartbeat, "mark_entries_complete",
                          side_effect=lambda _c, e: deleted_entries.append(e["id"])),
             patch.object(heartbeat, "send_email",
                          side_effect=lambda *a, **kw: sent_emails.append(kw)),
@@ -1952,7 +1856,8 @@ class HeartbeatTests(unittest.TestCase):
             )
 
         self.assertTrue(reverted)
-        self.assertEqual(sorted(deleted_entries), ["a1", "a2", "a3"])
+        self.assertEqual(client.downgrade["p_user"], profile["id"])
+        self.assertEqual(deleted_entries, [])  # Deletion belongs to the SQL transaction.
         self.assertEqual(len(sent_emails), 1)
         # First update is the wipe
         self.assertEqual(update_calls[0]["timer_days"], 30)
@@ -2109,7 +2014,7 @@ class HeartbeatTests(unittest.TestCase):
             result = heartbeat.verify_subscription_with_revenuecat("secret", "user-expired")
         self.assertEqual(result, "free")
 
-    def test_rc_verify_404_returns_free(self):
+    def test_rc_verify_404_preserves_plan(self):
         """User not found in RC → free."""
         with patch.object(
             heartbeat, "_get_http_session",
@@ -2118,7 +2023,7 @@ class HeartbeatTests(unittest.TestCase):
             })(),
         ):
             result = heartbeat.verify_subscription_with_revenuecat("secret", "user-404")
-        self.assertEqual(result, "free")
+        self.assertIsNone(result)
 
     def test_rc_verify_api_error_returns_none(self):
         """API error (500, timeout) → None (preserve DB value)."""
@@ -2143,6 +2048,7 @@ class HeartbeatTests(unittest.TestCase):
              "data_key_encrypted": "dk1", "hmac_signature": "sig"},
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-tamper",
             "email": "owner@example.com",
             "sender_name": "Bob",
@@ -2164,7 +2070,7 @@ class HeartbeatTests(unittest.TestCase):
                          side_effect=_decrypt_side_effect),
             patch.object(heartbeat, "compute_hmac_signature", return_value="sig"),
             patch.object(heartbeat, "release_entry_lock") as mock_release,
-            patch.object(heartbeat, "delete_entry") as mock_delete,
+            patch.object(heartbeat, "mark_entries_complete") as mock_delete,
             patch.object(heartbeat, "_try_send_tampering_notification") as mock_tamper,
         ):
             had_send, input_send_count = heartbeat.process_expired_entries(
@@ -2182,11 +2088,7 @@ class HeartbeatTests(unittest.TestCase):
             mock_tamper.call_args.kwargs["decryption_failures"], 1,
         )
 
-    # ── Multiple HMAC mismatches all delivered ──
-
-    def test_multiple_hmac_mismatches_all_delivered(self):
-        """3 entries all with HMAC mismatch (key rotation) — ALL must be delivered
-        when AES-GCM decryption succeeds for each."""
+    def test_multiple_mismatches_release_each_claim(self):
         now = datetime(2026, 2, 7, 10, 0, tzinfo=timezone.utc)
         entries = [
             {"id": f"rot-{i}", "action_type": "send", "title": f"Entry {i}",
@@ -2195,6 +2097,7 @@ class HeartbeatTests(unittest.TestCase):
             for i in range(3)
         ]
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-multi-rot",
             "sender_name": "Charlie",
             "hmac_key_encrypted": "enc-hmac",
@@ -2221,8 +2124,7 @@ class HeartbeatTests(unittest.TestCase):
             patch.object(heartbeat, "build_unlock_email_payload", return_value={"mock": True}),
             patch.object(heartbeat, "_post_json_with_retries",
                          return_value=_DummyResponse(200, '{"data": [{"id":"r"}]}')),
-            patch.object(heartbeat, "mark_entry_sent", return_value=True),
-            patch.object(heartbeat, "delete_entry") as mock_delete,
+            patch.object(heartbeat, "mark_entries_complete") as mock_delete,
             patch.object(heartbeat, "release_entry_lock") as mock_release,
             patch.object(heartbeat, "send_executed_push", return_value=True),
         ):
@@ -2232,10 +2134,10 @@ class HeartbeatTests(unittest.TestCase):
                 viewer_base_url="https://v.x", fcm_ctx=None, now=now,
             )
 
-        self.assertTrue(had_send, "ALL entries must be delivered despite HMAC mismatches")
+        self.assertFalse(had_send)
         self.assertEqual(input_send_count, 3)
         mock_delete.assert_not_called()
-        mock_release.assert_not_called()
+        self.assertEqual(mock_release.call_count, 3)
 
     # ── FCM push payload includes Android tag ──
 
@@ -2297,6 +2199,7 @@ class HeartbeatTests(unittest.TestCase):
         """A pro user with timer_days=30 (never changed) must NOT be downgraded.
         handle_subscription_downgrade only fires when sub_status is already 'free'."""
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-pro-default",
             "email": "pro@example.com",
             "sender_name": "ProUser",
@@ -2320,6 +2223,7 @@ class HeartbeatTests(unittest.TestCase):
     def test_free_user_custom_timer_is_downgraded(self):
         """A free user with timer_days=90 (pro artifact) MUST be downgraded."""
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-free-custom",
             "email": "ex@example.com",
             "sender_name": "ExPro",
@@ -2331,32 +2235,15 @@ class HeartbeatTests(unittest.TestCase):
         }
         now = datetime(2026, 2, 7, 10, 0, tzinfo=timezone.utc)
 
-        update_calls = []
-
-        class _FakeTable:
-            def __init__(self):
-                self._chain = {}
-            def table(self, name):
-                return self
-            def update(self, data):
-                update_calls.append(data)
-                return self
-            def eq(self, *a):
-                return self
-            def execute(self):
-                return type("R", (), {"data": [], "count": 0})()
-            def select(self, *a, **kw):
-                return self
-
+        client = _MinimalClient()
         with patch.object(heartbeat, "send_email"):
             result = heartbeat.handle_subscription_downgrade(
-                client=_FakeTable(), profile=profile, active_entries=[],
+                client=client, profile=profile, active_entries=[],
                 resend_key="rk", from_email="f@x.com", now=now,
             )
 
         self.assertTrue(result, "Free user with custom timer MUST be downgraded")
-        # First update call should reset timer_days to 30
-        self.assertEqual(update_calls[0]["timer_days"], 30)
+        self.assertEqual(client.downgrade["p_version"], profile["updated_at"])
 
     # ── ZK mode tests ──
 
@@ -2448,6 +2335,7 @@ class HeartbeatTests(unittest.TestCase):
     def test_scheduled_mode_no_global_timer_dependency(self):
         """Scheduled mode profiles don't need last_check_in for processing."""
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "u1", "app_mode": "scheduled",
             "last_check_in": None,
             "timer_days": 30,
@@ -2510,6 +2398,7 @@ class HeartbeatTests(unittest.TestCase):
         deleted_entries = []
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-recurring-only",
             "email": "rec@example.com",
             "sender_name": "RecurringUser",
@@ -2523,7 +2412,7 @@ class HeartbeatTests(unittest.TestCase):
         ]
 
         with (
-            patch.object(heartbeat, "delete_entry",
+            patch.object(heartbeat, "mark_entries_complete",
                          side_effect=lambda _c, e: deleted_entries.append(e)),
             patch.object(heartbeat, "send_email",
                          side_effect=lambda *args, **kwargs: None),
@@ -2544,6 +2433,7 @@ class HeartbeatTests(unittest.TestCase):
         client = _MinimalClient()
 
         profile = {
+            "updated_at": "2026-01-01T00:00:00Z",
             "id": "user-plain-free",
             "email": "plain@example.com",
             "sender_name": "PlainFree",

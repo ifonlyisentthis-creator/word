@@ -17,6 +17,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'config/app_config.dart';
 
 import 'screens/auth_gate.dart';
+import 'screens/app_lock_gate.dart';
 
 import 'services/auth_controller.dart';
 
@@ -31,6 +32,7 @@ late AuthController _authController;
 final ThemeProvider _themeProvider = ThemeProvider();
 
 Future<void> main() async {
+  if (!kDebugMode) debugPrint = (String? message, {int? wrapWidth}) {};
   final widgetsBinding = WidgetsFlutterBinding.ensureInitialized();
 
   FlutterNativeSplash.preserve(widgetsBinding: widgetsBinding);
@@ -38,7 +40,24 @@ Future<void> main() async {
   GoogleFonts.config.allowRuntimeFetching = false;
 
   // Init everything WHILE native splash is visible (no black screen)
-  await _initServices();
+  try {
+    await _initServices().timeout(const Duration(seconds: 25));
+  } catch (error) {
+    debugPrint('Startup failed: ${error.runtimeType}');
+    runApp(const MaterialApp(
+      debugShowCheckedModeBanner: false,
+      home: Scaffold(
+        backgroundColor: Color(0xff101010),
+        body: Center(child: Padding(
+          padding: EdgeInsets.all(32),
+          child: Text('Afterword could not start. Check your connection and reopen the app. If this continues, contact support.',
+            textAlign: TextAlign.center, style: TextStyle(color: Colors.white)),
+        )),
+      ),
+    ));
+    FlutterNativeSplash.remove();
+    return;
+  }
 
   // Global error handlers — never show red screen of death to users
   FlutterError.onError = (details) {
@@ -63,43 +82,51 @@ Future<void> _initServices() async {
   final config = AppConfig.fromEnv();
   _appConfig = config;
 
+  // ONLY block on Firebase + Supabase (parallel, ~500ms)
+  await Future.wait([
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.android ||
+            defaultTargetPlatform == TargetPlatform.iOS))
+      _initializePush(),
+    Supabase.initialize(
+      url: config.supabaseUrl,
+      publishableKey: config.supabaseAnonKey,
+      authOptions: FlutterAuthClientOptions(authFlowType: AuthFlowType.pkce),
+      debug: kDebugMode,
+    ),
+  ]);
+
+  // Create controllers (sync constructors, instant)
+  _revenueCatController = RevenueCatController(
+    entitlementId: config.revenueCatEntitlementId,
+  );
+  _authController = AuthController(
+    supabaseClient: Supabase.instance.client,
+    revenueCatController: _revenueCatController,
+    redirectUrl: config.supabaseAuthRedirectUrl,
+    pushService: PushService(client: Supabase.instance.client),
+  );
+
+  // Load cached theme/soul fire from local storage BEFORE first frame
+  // prevents the theme flicker (purple default → user's theme)
   try {
-    // ONLY block on Firebase + Supabase (parallel, ~500ms)
-    await Future.wait([
-      if (!kIsWeb &&
-          (defaultTargetPlatform == TargetPlatform.android ||
-              defaultTargetPlatform == TargetPlatform.iOS))
-        Firebase.initializeApp(),
-      Supabase.initialize(
-        url: config.supabaseUrl,
-        publishableKey: config.supabaseAnonKey,
-        authOptions: FlutterAuthClientOptions(authFlowType: AuthFlowType.pkce),
-        debug: kDebugMode,
-      ),
-    ]);
-
-    // Create controllers (sync constructors, instant)
-    _revenueCatController = RevenueCatController(
-      entitlementId: config.revenueCatEntitlementId,
-    );
-    _authController = AuthController(
-      supabaseClient: Supabase.instance.client,
-      revenueCatController: _revenueCatController,
-      redirectUrl: config.supabaseAuthRedirectUrl,
-      pushService: PushService(client: Supabase.instance.client),
-    );
-
-    // Load cached theme/soul fire from local storage BEFORE first frame
-    // prevents the theme flicker (purple default → user's theme)
     await _themeProvider.loadCached();
+  } catch (_) {
+    debugPrint('Cached preferences unavailable');
+  }
 
-    // Quick sync init: reads cached session + starts listener (<1ms)
-    // AuthGate will know auth state immediately — no wrong screen flash
-    _authController.quickInit();
+  // Quick sync init: reads cached session + starts listener (<1ms)
+  // AuthGate will know auth state immediately — no wrong screen flash
+  _authController.quickInit();
 
-    // Heavy network stuff (RevenueCat, push, login) deferred to after UI
-  } catch (e) {
-    debugPrint('Bootstrap error: $e');
+  // Heavy network stuff (RevenueCat, push, login) deferred to after UI
+}
+
+Future<void> _initializePush() async {
+  try {
+    await Firebase.initializeApp().timeout(const Duration(seconds: 5));
+  } catch (_) {
+    debugPrint('Push notifications unavailable');
   }
 }
 
@@ -133,10 +160,10 @@ class _AfterwordAppState extends State<AfterwordApp> {
       await _revenueCatController.configure(
         apiKey: _appConfig.revenueCatApiKey,
       );
-      await _authController.deferredInit();
     } catch (e) {
-      debugPrint('Deferred init error: $e');
+      debugPrint('Billing initialization unavailable');
     }
+    await _authController.deferredInit();
   }
 
   @override
@@ -154,14 +181,23 @@ class _AfterwordAppState extends State<AfterwordApp> {
 
       child: Consumer<ThemeProvider>(
         builder: (context, themeProvider, child) {
+          final userId = context.select<AuthController, String?>(
+            (auth) => auth.isSigningOut ? null : auth.user?.id,
+          );
           final selected = themeProvider.themeData.toFlutterTheme();
           // Use the full selected theme — only keep GoogleFonts textTheme
           final merged = selected.copyWith(textTheme: _cachedTheme.textTheme);
           return MaterialApp(
+            key: ValueKey(userId),
             title: 'Afterword',
             theme: merged,
             debugShowCheckedModeBanner: false,
             scrollBehavior: const _PremiumScrollBehavior(),
+            // Cover the navigator itself, including dialogs and pushed routes.
+            builder: (context, child) {
+              if (userId == null) return child!;
+              return AppLockGate(key: ValueKey(userId), child: child!);
+            },
             home: const AuthGate(),
           );
         },

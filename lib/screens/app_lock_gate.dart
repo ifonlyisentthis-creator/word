@@ -88,7 +88,9 @@ class _AppLockGateState extends State<AppLockGate>
 
     WidgetsBinding.instance.removeObserver(this);
 
-    unawaited(_auth.stopAuthentication());
+    if (_isSupportedPlatform && _isAuthenticating) {
+      unawaited(_auth.stopAuthentication().catchError((_) => false));
+    }
 
     super.dispose();
 
@@ -102,9 +104,12 @@ class _AppLockGateState extends State<AppLockGate>
 
     if (!_isSupportedPlatform) return;
 
-    if (state == AppLifecycleState.paused) {
-
-      _wasPaused = true;
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      if (_isUnlocked && !_isAuthenticating) {
+        _wasPaused = true;
+        FocusManager.instance.primaryFocus?.unfocus();
+        setState(() => _isUnlocked = false);
+      }
 
       return;
 
@@ -112,7 +117,7 @@ class _AppLockGateState extends State<AppLockGate>
 
     if (state == AppLifecycleState.resumed) {
 
-      if (_wasPaused && _isUnlocked && !_isAuthenticating) {
+      if (_wasPaused && !_isAuthenticating) {
 
         _wasPaused = false;
 
@@ -296,7 +301,7 @@ class _AppLockGateState extends State<AppLockGate>
           enabled: !locked,
           child: Offstage(
             offstage: locked,
-            child: widget.child,
+            child: ExcludeFocus(excluding: locked, child: widget.child),
           ),
         ),
 
@@ -435,32 +440,6 @@ class _AppLockGateState extends State<AppLockGate>
                                   icon: const Icon(Icons.fingerprint),
 
                                   label: const Text('Unlock Vault'),
-
-                                ),
-
-                              ),
-
-                            if (kDebugMode && !_isAuthenticating)
-
-                              SizedBox(
-
-                                width: double.infinity,
-
-                                child: TextButton(
-
-                                  onPressed: () {
-
-                                    setState(() {
-
-                                      _isUnlocked = true;
-
-                                      _errorMessage = null;
-
-                                    });
-
-                                  },
-
-                                  child: const Text('Skip (Debug)'),
 
                                 ),
 

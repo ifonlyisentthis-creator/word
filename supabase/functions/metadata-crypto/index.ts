@@ -1,5 +1,5 @@
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
 
 export {};
 
@@ -65,29 +65,27 @@ async function deriveServerKey(serverSecret: string): Promise<CryptoKey> {
   return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
-async function computeHmacBase64(message: string, keyBytes: Uint8Array): Promise<string> {
+async function verifyHmac(message: string, keyBytes: Uint8Array, proof: string): Promise<boolean> {
   const key = await crypto.subtle.importKey(
     "raw",
     toArrayBuffer(keyBytes),
     { name: "HMAC", hash: "SHA-256" },
     false,
-    ["sign"],
+    ["verify"],
   );
-  const signature = new Uint8Array(
-    await crypto.subtle.sign(
-      "HMAC",
-      key,
-      toArrayBuffer(encoder.encode(message)),
-    ),
-  );
-  return b64Encode(signature);
+  return crypto.subtle.verify("HMAC", key, toArrayBuffer(b64Decode(proof)),
+    toArrayBuffer(encoder.encode(message)));
 }
 
-async function encryptBytes(plaintext: Uint8Array, key: CryptoKey): Promise<string> {
+function accountContext(userId: string): ArrayBuffer {
+  return toArrayBuffer(encoder.encode("afterword:v2:" + userId));
+}
+
+async function encryptBytes(plaintext: Uint8Array, key: CryptoKey, userId: string): Promise<string> {
   const nonce = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = new Uint8Array(
     await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv: toArrayBuffer(nonce) },
+      { name: "AES-GCM", iv: toArrayBuffer(nonce), additionalData: accountContext(userId) },
       key,
       toArrayBuffer(plaintext),
     ),
@@ -98,23 +96,25 @@ async function encryptBytes(plaintext: Uint8Array, key: CryptoKey): Promise<stri
   }
   const cipherText = encrypted.slice(0, encrypted.length - tagLength);
   const tag = encrypted.slice(encrypted.length - tagLength);
-  return `${b64Encode(nonce)}.${b64Encode(cipherText)}.${b64Encode(tag)}`;
+  return `v2:${b64Encode(nonce)}.${b64Encode(cipherText)}.${b64Encode(tag)}`;
 }
 
-async function decryptBytes(encoded: string, key: CryptoKey): Promise<Uint8Array> {
-  const parts = encoded.split(".");
+async function decryptBytes(encoded: string, key: CryptoKey, userId: string): Promise<Uint8Array> {
+  const bound = encoded.startsWith("v2:");
+  const parts = (bound ? encoded.slice(3) : encoded).split(".");
   if (parts.length !== 3) {
     throw new Error("Invalid encrypted payload.");
   }
   const nonce = b64Decode(parts[0]);
   const cipherText = b64Decode(parts[1]);
   const tag = b64Decode(parts[2]);
+  if (nonce.length !== 12 || tag.length !== 16) throw new Error("Invalid metadata");
   const combined = new Uint8Array(cipherText.length + tag.length);
   combined.set(cipherText, 0);
   combined.set(tag, cipherText.length);
   const clear = new Uint8Array(
     await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: toArrayBuffer(nonce) },
+      { name: "AES-GCM", iv: toArrayBuffer(nonce), additionalData: bound ? accountContext(userId) : undefined },
       key,
       toArrayBuffer(combined),
     ),
@@ -179,41 +179,37 @@ async function getProfileHmacKeyEncrypted(
   return null;
 }
 
-async function verifyDecryptProof(authHeader: string, ciphertext: string, proofB64: string): Promise<boolean> {
-  const supabaseUrl = Deno.env.get("SUPABASE_URL") || "";
-  const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY") || "";
-  if (!supabaseUrl || !supabaseAnonKey) {
-    return false;
-  }
+async function verifyDecryptProof(authHeader: string, userId: string, key: CryptoKey,
+  ciphertext: string, proof: string, op: string): Promise<boolean> {
+  const url = Deno.env.get("SUPABASE_URL")!;
+  const anon = Deno.env.get("SUPABASE_ANON_KEY")!;
+  const encrypted = await getProfileHmacKeyEncrypted(url, anon, authHeader, userId);
+  if (!encrypted || !proof || !ciphertext) return false;
+  const signingKey = await decryptBytes(encrypted, key, userId);
+  if (!await verifyHmac(ciphertext, signingKey, proof)) return false;
 
-  const userId = await getUserIdFromAuth(supabaseUrl, supabaseAnonKey, authHeader);
-  if (!userId) {
-    return false;
-  }
-
-  const hmacKeyEncrypted = await getProfileHmacKeyEncrypted(
-    supabaseUrl,
-    supabaseAnonKey,
-    authHeader,
-    userId,
-  );
-  if (!hmacKeyEncrypted) {
-    return false;
-  }
-
-  const serverSecret = Deno.env.get("SERVER_SECRET") || "";
-  if (!serverSecret) {
-    return false;
-  }
-  const serverKey = await deriveServerKey(serverSecret);
-  const clearHmacKeyBytes = await decryptBytes(String(hmacKeyEncrypted), serverKey);
-  const expected = await computeHmacBase64(ciphertext, clearHmacKeyBytes);
-  return expected === proofB64;
+  // Legacy envelopes lack account binding. Restrict both formats to the
+  // authenticated user's stored metadata and never unwrap profile keys.
+  const column = op === "decrypt_text" ? "recipient_email_encrypted" : "data_key_encrypted";
+  const query = new URL(url + "/rest/v1/vault_entries");
+  query.searchParams.set("user_id", "eq." + userId);
+  query.searchParams.set("select", column);
+  const response = await fetchWithTimeout(query.toString(), {
+    headers: { apikey: anon, Authorization: authHeader },
+  });
+  if (!response.ok) return false;
+  const rows = await response.json();
+  return Array.isArray(rows) && rows.some((row) => {
+    const stored = row[column];
+    if (stored === ciphertext) return true;
+    try { return JSON.parse(stored)?.server === ciphertext; } catch { return false; }
+  });
 }
 
 Deno.serve(async (req: Request) => {
   const headers = new Headers({ "Content-Type": "application/json" });
   withCorsHeaders(headers);
+  headers.set("Cache-Control", "no-store");
 
   if (req.method === "OPTIONS") {
     return new Response(null, { headers, status: 204 });
@@ -243,27 +239,46 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const body = await req.json();
+    const url = Deno.env.get("SUPABASE_URL");
+    const anon = Deno.env.get("SUPABASE_ANON_KEY");
+    if (!url || !anon) return new Response(null, { headers, status: 500 });
+    const userId = await getUserIdFromAuth(url, anon, authHeader);
+    if (!userId) return new Response(null, { headers, status: 401 });
+    const reader = req.body?.getReader();
+    if (!reader) return new Response(null, { headers, status: 400 });
+    const bytes = new Uint8Array(8192);
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (size + value.length > bytes.length) {
+        await reader.cancel();
+        return new Response(null, { headers, status: 413 });
+      }
+      bytes.set(value, size);
+      size += value.length;
+    }
+    const body = JSON.parse(decoder.decode(bytes.subarray(0, size)));
     const op = String(body?.op || "");
     const key = await deriveServerKey(serverSecret);
 
     if (op === "encrypt_text") {
       const plaintext = String(body?.plaintext || "");
-      const ciphertext = await encryptBytes(encoder.encode(plaintext), key);
+      const ciphertext = await encryptBytes(encoder.encode(plaintext), key, userId);
       return new Response(JSON.stringify({ ciphertext }), { headers, status: 200 });
     }
 
     if (op === "decrypt_text") {
       const ciphertext = String(body?.ciphertext || "");
       const proof = String(body?.proof_b64 || "");
-      const ok = await verifyDecryptProof(authHeader, ciphertext, proof);
+      const ok = await verifyDecryptProof(authHeader, userId, key, ciphertext, proof, op);
       if (!ok) {
         return new Response(JSON.stringify({ error: "Forbidden" }), {
           headers,
           status: 403,
         });
       }
-      const clear = await decryptBytes(ciphertext, key);
+      const clear = await decryptBytes(ciphertext, key, userId);
       return new Response(JSON.stringify({ plaintext: decoder.decode(clear) }), {
         headers,
         status: 200,
@@ -273,21 +288,21 @@ Deno.serve(async (req: Request) => {
     if (op === "encrypt_bytes") {
       const bytesB64 = String(body?.bytes_b64 || "");
       const plaintextBytes = b64Decode(bytesB64);
-      const ciphertext = await encryptBytes(plaintextBytes, key);
+      const ciphertext = await encryptBytes(plaintextBytes, key, userId);
       return new Response(JSON.stringify({ ciphertext }), { headers, status: 200 });
     }
 
     if (op === "decrypt_bytes") {
       const ciphertext = String(body?.ciphertext || "");
       const proof = String(body?.proof_b64 || "");
-      const ok = await verifyDecryptProof(authHeader, ciphertext, proof);
+      const ok = await verifyDecryptProof(authHeader, userId, key, ciphertext, proof, op);
       if (!ok) {
         return new Response(JSON.stringify({ error: "Forbidden" }), {
           headers,
           status: 403,
         });
       }
-      const clear = await decryptBytes(ciphertext, key);
+      const clear = await decryptBytes(ciphertext, key, userId);
       return new Response(JSON.stringify({ bytes_b64: b64Encode(clear) }), {
         headers,
         status: 200,

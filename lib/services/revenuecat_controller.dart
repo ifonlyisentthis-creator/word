@@ -29,11 +29,10 @@ class RevenueCatController extends ChangeNotifier {
       _customerInfo?.entitlements.active.containsKey(entitlementId) ?? false;
 
   bool get isLifetime {
-    final active = _customerInfo?.entitlements.active;
-    if (active == null || active.isEmpty) return false;
-    return active.values.any(
-      (ent) => ent.productIdentifier.toLowerCase().contains('lifetime'),
-    );
+    final ent = _customerInfo?.entitlements.active[entitlementId];
+    return ent != null &&
+        (ent.expirationDate == null ||
+         ent.productIdentifier.toLowerCase().contains('lifetime'));
   }
 
   /// The product identifier of the user's active entitlement (if any).

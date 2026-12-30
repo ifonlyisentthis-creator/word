@@ -8,15 +8,21 @@ abstract class KeyMaterialStore {
   Future<void> storeHmacKey({required String userId, required List<int> bytes});
 
   Future<SecretKey> loadOrCreateDeviceWrappingKey({required String userId});
-  Future<void> storeDeviceWrappingKey({required String userId, required List<int> bytes});
+  Future<void> storeDeviceWrappingKey({
+    required String userId,
+    required List<int> bytes,
+  });
 
   Future<String?> readMnemonic({required String userId});
-  Future<void> storeMnemonic({required String userId, required String mnemonic});
+  Future<void> storeMnemonic({
+    required String userId,
+    required String mnemonic,
+  });
 }
 
 class DeviceSecretService implements KeyMaterialStore {
   DeviceSecretService({FlutterSecureStorage? storage})
-      : _storage = storage ?? const FlutterSecureStorage();
+    : _storage = storage ?? const FlutterSecureStorage();
 
   // Legacy single-slot keys (pre per-account migration)
   static const String _legacyHmacKey = 'afterword_hmac_key';
@@ -27,70 +33,68 @@ class DeviceSecretService implements KeyMaterialStore {
   String _hmacKeyFor(String userId) => 'afterword_hmac_key_$userId';
   String _deviceKeyFor(String userId) => 'afterword_device_wrap_v1_$userId';
 
-  @override
-  Future<SecretKey> loadOrCreateHmacKey({required String userId}) async {
-    final perAccountKey = _hmacKeyFor(userId);
+  // Controllers may ask for the same previously absent key concurrently.
+  static Future<void> _tail = Future<void>.value();
 
-    // 1. Per-account key (preferred)
-    final stored = await _storage.read(key: perAccountKey);
-    if (stored != null && stored.isNotEmpty) {
-      return SecretKey(base64.decode(stored));
-    }
-
-    // 2. Migrate from legacy single-slot key if it exists
-    final legacy = await _storage.read(key: _legacyHmacKey);
-    if (legacy != null && legacy.isNotEmpty) {
-      await _storage.write(key: perAccountKey, value: legacy);
-      await _storage.delete(key: _legacyHmacKey);
-      return SecretKey(base64.decode(legacy));
-    }
-
-    // 3. Generate new key
-    final key = SecretKeyData.random(length: 32);
-    final bytes = await key.extractBytes();
-    await _storage.write(key: perAccountKey, value: base64.encode(bytes));
-    return key;
+  static Future<T> _exclusive<T>(Future<T> Function() operation) {
+    final result = _tail.then((_) => operation());
+    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
   }
 
-  @override
-  Future<void> storeHmacKey({required String userId, required List<int> bytes}) async {
-    await _storage.write(key: _hmacKeyFor(userId), value: base64.encode(bytes));
+  Future<void> _save(String slot, List<int> bytes) async {
+    if (bytes.length != 32) throw const FormatException('Invalid device key.');
+    await _storage.write(key: slot, value: base64.encode(bytes));
   }
 
-  Future<void> clearHmacKey({required String userId}) async {
-    await _storage.delete(key: _hmacKeyFor(userId));
-  }
-
-  @override
-  Future<SecretKey> loadOrCreateDeviceWrappingKey({required String userId}) async {
-    final perAccountKey = _deviceKeyFor(userId);
-
-    final stored = await _storage.read(key: perAccountKey);
-    if (stored != null && stored.isNotEmpty) {
-      return SecretKey(base64.decode(stored));
-    }
-
-    final legacy = await _storage.read(key: _legacyDeviceKey);
-    if (legacy != null && legacy.isNotEmpty) {
-      await _storage.write(key: perAccountKey, value: legacy);
-      await _storage.delete(key: _legacyDeviceKey);
-      return SecretKey(base64.decode(legacy));
-    }
-
-    final key = SecretKeyData.random(length: 32);
-    final bytes = await key.extractBytes();
-    await _storage.write(key: perAccountKey, value: base64.encode(bytes));
-    return key;
-  }
+  Future<SecretKey> _getKey(String slot, String legacySlot) =>
+      _exclusive(() async {
+        final stored = await _storage.read(key: slot);
+        final legacy = stored == null
+            ? await _storage.read(key: legacySlot)
+            : null;
+        final encoded = stored ?? legacy;
+        if (encoded != null) {
+          final bytes = base64.decode(encoded);
+          if (bytes.length != 32) {
+            throw const FormatException('Invalid device key.');
+          }
+          if (legacy != null) {
+            await _save(slot, bytes);
+            await _storage.delete(key: legacySlot);
+          }
+          return SecretKey(bytes);
+        }
+        final key = SecretKeyData.random(length: 32);
+        await _save(slot, await key.extractBytes());
+        return key;
+      });
 
   @override
-  Future<void> storeDeviceWrappingKey({required String userId, required List<int> bytes}) async {
-    await _storage.write(key: _deviceKeyFor(userId), value: base64.encode(bytes));
-  }
+  Future<SecretKey> loadOrCreateHmacKey({required String userId}) =>
+      _getKey(_hmacKeyFor(userId), _legacyHmacKey);
 
-  Future<void> clearDeviceWrappingKey({required String userId}) async {
-    await _storage.delete(key: _deviceKeyFor(userId));
-  }
+  @override
+  Future<void> storeHmacKey({
+    required String userId,
+    required List<int> bytes,
+  }) => _exclusive(() => _save(_hmacKeyFor(userId), bytes));
+
+  Future<void> clearHmacKey({required String userId}) =>
+      _exclusive(() => _storage.delete(key: _hmacKeyFor(userId)));
+
+  @override
+  Future<SecretKey> loadOrCreateDeviceWrappingKey({required String userId}) =>
+      _getKey(_deviceKeyFor(userId), _legacyDeviceKey);
+
+  @override
+  Future<void> storeDeviceWrappingKey({
+    required String userId,
+    required List<int> bytes,
+  }) => _exclusive(() => _save(_deviceKeyFor(userId), bytes));
+
+  Future<void> clearDeviceWrappingKey({required String userId}) =>
+      _exclusive(() => _storage.delete(key: _deviceKeyFor(userId)));
 
   static const String _mnemonicPrefix = 'afterword_recovery_phrase';
   String _mnemonicKeyFor(String userId) => '${_mnemonicPrefix}_$userId';
@@ -101,7 +105,10 @@ class DeviceSecretService implements KeyMaterialStore {
   }
 
   @override
-  Future<void> storeMnemonic({required String userId, required String mnemonic}) async {
+  Future<void> storeMnemonic({
+    required String userId,
+    required String mnemonic,
+  }) async {
     await _storage.write(key: _mnemonicKeyFor(userId), value: mnemonic);
   }
 

@@ -1,6 +1,8 @@
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:afterword/services/device_secret_service.dart';
 
 import 'package:afterword/services/crypto_service.dart';
 
@@ -21,6 +23,61 @@ void main() {
   setUp(() {
     crypto = CryptoService();
   });
+
+  test(
+    'concurrent first opens share one device key for each account',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final keys = await Future.wait(
+        List.generate(24, (_) async {
+          final key = await DeviceSecretService().loadOrCreateDeviceWrappingKey(
+            userId: 'one',
+          );
+          return base64.encode(await key.extractBytes());
+        }),
+      );
+      expect(keys.toSet(), hasLength(1));
+      final other = await DeviceSecretService().loadOrCreateDeviceWrappingKey(
+        userId: 'two',
+      );
+      expect(base64.encode(await other.extractBytes()), isNot(keys.first));
+    },
+  );
+
+  test(
+    'invalid stored key is preserved and never silently regenerated',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({
+        'afterword_hmac_key_one': 'AA==',
+      });
+      final service = DeviceSecretService();
+      await expectLater(
+        service.loadOrCreateHmacKey(userId: 'one'),
+        throwsFormatException,
+      );
+      await expectLater(
+        service.loadOrCreateHmacKey(userId: 'one'),
+        throwsFormatException,
+      );
+      expect(
+        await (await service.loadOrCreateHmacKey(userId: 'two')).extractBytes(),
+        hasLength(32),
+      );
+    },
+  );
+
+  test(
+    'invalid AES-GCM dimensions and wrapped key lengths are refused',
+    () async {
+      final key = await crypto.generateDataKey();
+      await expectLater(
+        crypto.decryptBytes('AQ==..AA==', key),
+        throwsFormatException,
+      );
+      final invalid = await crypto.encryptBytes([1, 2, 3], key);
+      await expectLater(crypto.decryptKey(invalid, key), throwsFormatException);
+    },
+  );
 
   group('AES-256-GCM text encryption', () {
     test('encrypt then decrypt roundtrip', () async {
@@ -75,24 +132,27 @@ void main() {
       expect(encrypted1, isNot(encrypted2));
     });
 
-    test('SecretBox format is nonce.ciphertext.mac (3 dot-separated parts)', () async {
-      final key = await crypto.generateDataKey();
-      final encrypted = await crypto.encryptText('test', key);
+    test(
+      'SecretBox format is nonce.ciphertext.mac (3 dot-separated parts)',
+      () async {
+        final key = await crypto.generateDataKey();
+        final encrypted = await crypto.encryptText('test', key);
 
-      final parts = encrypted.split('.');
-      expect(parts.length, 3, reason: 'Expected nonce.ciphertext.mac format');
+        final parts = encrypted.split('.');
+        expect(parts.length, 3, reason: 'Expected nonce.ciphertext.mac format');
 
-      // Each part is valid base64
-      for (final part in parts) {
-        expect(() => base64.decode(part), returnsNormally);
-      }
+        // Each part is valid base64
+        for (final part in parts) {
+          expect(() => base64.decode(part), returnsNormally);
+        }
 
-      // Nonce should be 12 bytes (96 bits for AES-GCM)
-      expect(base64.decode(parts[0]).length, 12);
+        // Nonce should be 12 bytes (96 bits for AES-GCM)
+        expect(base64.decode(parts[0]).length, 12);
 
-      // MAC should be 16 bytes (128 bits for AES-GCM)
-      expect(base64.decode(parts[2]).length, 16);
-    });
+        // MAC should be 16 bytes (128 bits for AES-GCM)
+        expect(base64.decode(parts[2]).length, 16);
+      },
+    );
   });
 
   group('AES-256-GCM bytes encryption', () {
@@ -301,10 +361,16 @@ void main() {
       const recipient = 'encrypted_recipient';
 
       final original = await crypto.computeHmac('$payload|$recipient', key);
-      final tampered = await crypto.computeHmac('$payload|modified_recipient', key);
+      final tampered = await crypto.computeHmac(
+        '$payload|modified_recipient',
+        key,
+      );
 
-      expect(original, isNot(tampered),
-          reason: 'Heartbeat would reject this entry due to HMAC mismatch');
+      expect(
+        original,
+        isNot(tampered),
+        reason: 'Heartbeat would reject this entry due to HMAC mismatch',
+      );
     });
 
     test('empty recipient in signature message', () async {

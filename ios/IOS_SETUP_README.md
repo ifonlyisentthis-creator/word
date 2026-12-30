@@ -1,6 +1,6 @@
 # iOS Setup Guide — Afterword
 
-Everything possible has been pre-configured. The items below require **manual action** on a Mac with Xcode.
+Use iOS 15 or newer. The Xcode build checks the Firebase app, bundle ID and Google callback before compiling. Use the Firebase project associated with the worker's push service account. Confirm the project ID with the owner before switching projects. A similar display name is insufficient.
 
 ---
 

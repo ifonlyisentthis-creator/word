@@ -33,19 +33,13 @@ class CryptoService {
 
   Future<String> decryptText(String encoded, SecretKey key) async {
     final box = _decodeSecretBox(encoded);
-    final clearBytes = await _cipher.decrypt(
-      box,
-      secretKey: key,
-    );
+    final clearBytes = await _cipher.decrypt(box, secretKey: key);
     return utf8.decode(clearBytes);
   }
 
   Future<List<int>> decryptBytes(String encoded, SecretKey key) async {
     final box = _decodeSecretBox(encoded);
-    return _cipher.decrypt(
-      box,
-      secretKey: key,
-    );
+    return _cipher.decrypt(box, secretKey: key);
   }
 
   Future<String> encryptKey(SecretKey key, SecretKey wrappingKey) async {
@@ -55,15 +49,15 @@ class CryptoService {
 
   Future<SecretKey> decryptKey(String encoded, SecretKey wrappingKey) async {
     final clearBytes = await decryptBytes(encoded, wrappingKey);
+    if (clearBytes.length != 32) {
+      throw const FormatException('Invalid data key.');
+    }
     return SecretKey(clearBytes);
   }
 
   Future<String> computeHmac(String message, SecretKey key) async {
     final hmac = Hmac.sha256();
-    final mac = await hmac.calculateMac(
-      utf8.encode(message),
-      secretKey: key,
-    );
+    final mac = await hmac.calculateMac(utf8.encode(message), secretKey: key);
     return base64.encode(mac.bytes);
   }
 
@@ -79,10 +73,11 @@ class CryptoService {
     if (parts.length != 3) {
       throw const FormatException('Invalid encrypted payload.');
     }
-    return SecretBox(
-      base64.decode(parts[1]),
-      nonce: base64.decode(parts[0]),
-      mac: Mac(base64.decode(parts[2])),
-    );
+    final nonce = base64.decode(parts[0]);
+    final tag = base64.decode(parts[2]);
+    if (nonce.length != 12 || tag.length != 16) {
+      throw const FormatException('Invalid encrypted payload.');
+    }
+    return SecretBox(base64.decode(parts[1]), nonce: nonce, mac: Mac(tag));
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -6,9 +7,7 @@ import '../models/vault_entry.dart';
 import 'vault_service.dart';
 
 class VaultController extends ChangeNotifier {
-  VaultController({required VaultService vaultService, required String userId})
-    : _vaultService = vaultService,
-      _userId = userId;
+  VaultController({required this._vaultService, required this._userId});
 
   bool _isDisposed = false;
 
@@ -55,38 +54,43 @@ class VaultController extends ChangeNotifier {
   @override
   void dispose() {
     _isDisposed = true;
+    _payloadCache.clear();
     _cleanupAudioCache();
     super.dispose();
   }
 
-  /// Delete all decrypted temp audio files from disk.
+  static Future<void> _removeFile(String path) async {
+    try {
+      await File(path).delete();
+    } on FileSystemException {
+      // The OS or player may already have removed or locked the file.
+    }
+  }
+
   void _cleanupAudioCache() {
     for (final path in _audioCache.values) {
-      try {
-        final file = File(path);
-        if (file.existsSync()) file.deleteSync();
-      } catch (_) {}
+      unawaited(_removeFile(path));
     }
     _audioCache.clear();
   }
 
-  /// Remove a single entry's decrypted temp file from disk and cache.
   void _removeAudioCacheEntry(String entryId) {
     final path = _audioCache.remove(entryId);
-    if (path != null) {
-      try {
-        final file = File(path);
-        if (file.existsSync()) file.deleteSync();
-      } catch (_) {}
-    }
+    if (path != null) unawaited(_removeFile(path));
   }
 
+  bool _current(VaultEntry entry) =>
+      !_isDisposed &&
+      entry.userId == _userId &&
+      _entries.any(
+        (v) =>
+            v.id == entry.id &&
+            v.updatedAt == entry.updatedAt &&
+            v.hmacSignature == entry.hmacSignature,
+      );
+
   int get audioSecondsUsed => _entries
-      .where(
-        (entry) =>
-            entry.status == VaultStatus.active &&
-            entry.dataType == VaultDataType.audio,
-      )
+      .where((entry) => entry.dataType == VaultDataType.audio)
       .fold(0, (total, entry) => total + (entry.audioDurationSeconds ?? 0));
 
   Future<void> loadEntries() async {
@@ -108,9 +112,17 @@ class VaultController extends ChangeNotifier {
   Future<void> _loadEntriesInternal() async {
     _setLoading(true);
     try {
-      _entries = await _vaultService.fetchEntries(_userId);
-      _entriesLoaded = true;
+      final previous = _entries;
+      final loaded = await _vaultService.fetchEntries(_userId);
       if (_isDisposed) return;
+      _entries = loaded;
+      for (final old in previous) {
+        if (!_current(old)) {
+          _payloadCache.remove(old.id);
+          _removeAudioCacheEntry(old.id);
+        }
+      }
+      _entriesLoaded = true;
       _errorMessage = null;
     } catch (_) {
       _errorMessage = 'Unable to load your vault.';
@@ -120,11 +132,13 @@ class VaultController extends ChangeNotifier {
   }
 
   Future<VaultEntryPayload?> loadPayload(VaultEntry entry) async {
+    if (!_current(entry)) return null;
     if (_payloadCache.containsKey(entry.id)) {
       return _payloadCache[entry.id];
     }
     try {
       final payload = await _vaultService.decryptEntry(entry);
+      if (!_current(entry)) return null;
       _payloadCache[entry.id] = payload;
       return payload;
     } catch (_) {
@@ -135,7 +149,7 @@ class VaultController extends ChangeNotifier {
   }
 
   Future<String?> loadAudioPath(VaultEntry entry) async {
-    if (entry.dataType != VaultDataType.audio) {
+    if (!_current(entry) || entry.dataType != VaultDataType.audio) {
       return null;
     }
     if (_audioCache.containsKey(entry.id)) {
@@ -143,6 +157,10 @@ class VaultController extends ChangeNotifier {
     }
     try {
       final path = await _vaultService.downloadAudio(entry);
+      if (!_current(entry) || _audioCache.containsKey(entry.id)) {
+        await _removeFile(path);
+        return _current(entry) ? _audioCache[entry.id] : null;
+      }
       _audioCache[entry.id] = path;
       return path;
     } catch (_) {
@@ -287,12 +305,8 @@ class VaultController extends ChangeNotifier {
       return 'Write something before saving.';
     }
 
-    // Tier-based vault count limits (active + sent in grace count toward limit)
-    final slotCount = _entries
-        .where((entry) =>
-            entry.status == VaultStatus.active ||
-            entry.status == VaultStatus.sent)
-        .length;
+    // Active, sending and retained sent entries all consume capacity.
+    final slotCount = _entries.length;
     final maxEntries = maxEntriesFor(isPro: isPro, isLifetime: isLifetime);
 
     if (!isPro) {

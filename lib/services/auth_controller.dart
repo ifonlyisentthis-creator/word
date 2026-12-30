@@ -10,13 +10,11 @@ import 'revenuecat_controller.dart';
 
 class AuthController extends ChangeNotifier {
   AuthController({
-    required SupabaseClient supabaseClient,
-    required RevenueCatController revenueCatController,
+    required this._supabaseClient,
+    required this._revenueCatController,
     required String redirectUrl,
-    required PushService pushService,
-  }) : _supabaseClient = supabaseClient,
-       _revenueCatController = revenueCatController,
-       _pushService = pushService;
+    required this._pushService,
+  });
 
   final SupabaseClient _supabaseClient;
   final RevenueCatController _revenueCatController;
@@ -77,8 +75,6 @@ class AuthController extends ChangeNotifier {
       await _ensureGoogleInit();
       final gsi = GoogleSignIn.instance;
 
-      await gsi.disconnect().catchError((_) {});
-      await gsi.signOut().catchError((_) {});
       final account = await gsi.authenticate();
       final auth = account.authentication;
       final idToken = auth.idToken;
@@ -94,9 +90,10 @@ class AuthController extends ChangeNotifier {
         idToken: idToken,
       );
       _lastFailure = null;
-    } on GoogleSignInException catch (_) {
-      // User cancelled or other Google-specific error
-      _lastFailure = null;
+    } on GoogleSignInException catch (e) {
+      _lastFailure = e.code == GoogleSignInExceptionCode.canceled
+          ? null
+          : const AuthFailure('Google sign-in is unavailable. Please retry.');
     } on AuthException catch (exception) {
       _lastFailure = AuthFailure(exception.message);
     } on SocketException catch (_) {
@@ -143,11 +140,14 @@ class AuthController extends ChangeNotifier {
         // Push cleanup is best-effort — must not block sign-out.
       }
 
-      await _ensureGoogleInit();
-      final gsi = GoogleSignIn.instance;
-      await gsi.signOut().catchError((_) {});
-      await gsi.disconnect().catchError((_) {});
-
+      try {
+        await _ensureGoogleInit().timeout(const Duration(seconds: 5));
+        await GoogleSignIn.instance.signOut().timeout(
+          const Duration(seconds: 5),
+        );
+      } catch (_) {
+        debugPrint('Google sign-out unavailable');
+      }
       await _supabaseClient.auth.signOut();
       _lastFailure = null;
     } on AuthException catch (exception) {
@@ -155,6 +155,7 @@ class AuthController extends ChangeNotifier {
     } catch (_) {
       _lastFailure = const AuthFailure('Unable to sign out. Please try again.');
     } finally {
+      _signingOut = false;
       _setLoading(false);
     }
   }
@@ -172,21 +173,31 @@ class AuthController extends ChangeNotifier {
       // Only log out if we previously had a signed-in user AND signOut()
       // hasn't already handled cleanup. signOut() sets _signingOut = true
       // before calling auth.signOut(), which triggers this listener.
-      await _pushService.onSignOut();
-      await _revenueCatController.logOut();
+      try {
+        await _pushService.onSignOut();
+      } catch (_) {}
+      if (_user == null) await _revenueCatController.logOut();
     }
     if (_user == null) {
       _signingOut = false;
       _servicesBoundUserId = null;
     }
-    notifyListeners();
+    if (!_isDisposed) notifyListeners();
   }
 
   Future<void> _bindServicesForUser(String userId) async {
     if (_servicesBoundUserId == userId) return;
-    await _pushService.onSignIn(userId);
-    await _revenueCatController.logIn(userId);
     _servicesBoundUserId = userId;
+    try {
+      await Future.wait([
+        _pushService.onSignIn(userId).catchError((Object _) {
+          debugPrint('Push registration unavailable');
+        }),
+        _revenueCatController.logIn(userId),
+      ]);
+    } catch (_) {
+      if (_servicesBoundUserId == userId) _servicesBoundUserId = null;
+    }
   }
 
   bool _isDisposed = false;

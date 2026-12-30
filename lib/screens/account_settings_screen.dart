@@ -328,7 +328,7 @@ class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
                                       ),
                                       const SizedBox(height: 4),
                                       Text(
-                                        'Permanently delete your account and every vault entry.',
+                                        'Permanently delete all vault entries and sign out. If you have audio files, account deletion finishes after the server removes them.',
                                         style: theme.textTheme.bodySmall
                                             ?.copyWith(color: Colors.white60),
                                       ),

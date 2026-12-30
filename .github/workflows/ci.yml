@@ -6,21 +6,27 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
 jobs:
   flutter:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: '3.47.0'
           cache: true
 
       - name: Install Flutter dependencies
-        run: flutter pub get
+        run: flutter pub get --enforce-lockfile
 
       - name: Static analysis
         run: flutter analyze
@@ -28,14 +34,19 @@ jobs:
       - name: Flutter tests
         run: flutter test
 
+      - name: Build Android debug APK
+        run: flutter build apk --debug
+
   automation:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
 
@@ -47,3 +58,20 @@ jobs:
 
       - name: Run heartbeat unit tests
         run: python -m unittest discover automation/tests -v
+
+      - name: Check installed packages and known advisories
+        run: |
+          python -m pip check
+          python -m pip install pip-audit==2.10.1
+          python -m pip_audit -r automation/requirements.txt -r automation/requirements-artwork.txt
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Test schema, web and Edge Functions
+        run: |
+          npm ci --prefix automation --ignore-scripts
+          node --experimental-strip-types --test automation/database.test.mjs test/web/*.test.mjs
+          node automation/build-web.mjs
+          npm audit --prefix automation --audit-level=high

@@ -1,16 +1,27 @@
 const config = window.AFTERWORD_VIEWER_CONFIG || {};
 const audioBucket = config.audioBucket || "vault-audio";
 
-let _supabaseClient = null;
-function getClient() {
-  if (_supabaseClient) return _supabaseClient;
-  const url = config.supabaseUrl || "";
-  const key = config.supabaseAnonKey || "";
-  if (!url || !key || url.includes("YOUR_") || key.includes("YOUR_")) {
-    return null;
-  }
-  _supabaseClient = supabase.createClient(url, key);
-  return _supabaseClient;
+// This page needs only two public RPCs and a private bucket download.
+// Keep the recipient key out of all requests and third-party scripts.
+async function request(path, body) {
+  const base = new URL(config.supabaseUrl);
+  if (base.protocol !== "https:") throw new Error("could_not_verify");
+  const response = await fetch(new URL(path, base), {
+    method: body ? "POST" : "GET",
+    headers: {
+      apikey: config.supabaseAnonKey,
+      Authorization: "Bearer " + config.supabaseAnonKey,
+      ...(body ? { "Content-Type": "application/json" } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+    credentials: "omit",
+    redirect: "error",
+    cache: "no-store",
+    referrerPolicy: "no-referrer",
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!response.ok) throw new Error("could_not_verify");
+  return body ? response.json() : response.blob();
 }
 
 const entryInput = document.getElementById("entry-id");
@@ -78,6 +89,7 @@ function decodeSecretBox(encoded) {
 
 async function decryptPayload(encoded, keyBytes) {
   const { nonce, cipherText, tag } = decodeSecretBox(encoded);
+  if (nonce.length !== 12 || tag.length !== 16 || keyBytes.length !== 32) throw new Error("decrypt_failed");
   const combined = new Uint8Array(cipherText.length + tag.length);
   combined.set(cipherText, 0);
   combined.set(tag, cipherText.length);
@@ -94,7 +106,7 @@ async function decryptPayload(encoded, keyBytes) {
     {
       name: "AES-GCM",
       iv: nonce,
-      tagLength: tag.length * 8,
+      tagLength: 128,
     },
     key,
     combined
@@ -212,6 +224,7 @@ function renderPermanentlyDeletedMessage() {
 }
 
 async function unlock() {
+  if (unlockButton.disabled) return;
   clearResult();
 
   const entryId = entryInput.value.trim();
@@ -222,8 +235,11 @@ async function unlock() {
     return;
   }
 
-  const client = getClient();
-  if (!client) {
+  if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(entryId)) {
+    setStatus("Check the Entry ID in your email.", "error");
+    return;
+  }
+  if (!config.supabaseUrl || !config.supabaseAnonKey) {
     setStatus("This viewer is temporarily unavailable. Please try again later.", "error");
     return;
   }
@@ -232,14 +248,11 @@ async function unlock() {
   unlockButton.disabled = true;
 
   try {
-    const { data: entryStatus, error: statusError } = await client.rpc(
-      "viewer_entry_status",
+    const entryStatus = await request(
+      "/rest/v1/rpc/viewer_entry_status",
       { entry_id: entryId }
     );
 
-    if (statusError) {
-      throw new Error("could_not_verify");
-    }
 
     // Entry and tombstone both deleted (grace period fully expired and cleaned up)
     if (!entryStatus || !entryStatus.state) {
@@ -254,7 +267,7 @@ async function unlock() {
       return;
     }
 
-    if (entryStatus?.state === "unavailable") {
+    if (entryStatus.state !== "available") {
       throw new Error("unavailable");
     }
 
@@ -268,19 +281,21 @@ async function unlock() {
     let keyBytes;
     try {
       keyBytes = base64ToBytes(keyValue);
+      if (keyBytes.length !== 32) throw new Error("invalid_key_format");
     } catch (_) {
       throw new Error("invalid_key_format");
     }
 
-    const { data: entry, error } = await client.rpc("viewer_get_entry", {
+    const entry = await request("/rest/v1/rpc/viewer_get_entry", {
       entry_id: entryId,
     });
 
-    if (error || !entry) {
+    if (!entry) {
       throw new Error("not_found");
     }
 
-    if (entry.status && !['sent', 'sending', 'active'].includes(entry.status)) {
+    if (entry.id.toLowerCase() !== entryId.toLowerCase() ||
+        !(entry.status === "sent" || (entry.status === "active" && entry.entry_mode === "recurring"))) {
       throw new Error("unavailable");
     }
 
@@ -299,14 +314,12 @@ async function unlock() {
       if (!entry.audio_file_path) {
         throw new Error("audio_missing");
       }
-      const { data: audioBlob, error: audioError } = await client.storage
-        .from(audioBucket)
-        .download(entry.audio_file_path);
-
-      if (audioError || !audioBlob) {
+      const parts = entry.audio_file_path.split("/");
+      if (parts.length !== 2 || parts.some(part => !/^[a-f0-9_-]+(?:\.enc)?$/i.test(part))) {
         throw new Error("audio_missing");
       }
-
+      const audioBlob = await request("/storage/v1/object/authenticated/" +
+        encodeURIComponent(audioBucket) + "/" + parts.map(encodeURIComponent).join("/"));
       let decryptedBytes;
       try {
         const encryptedText = await audioBlob.text();
@@ -372,3 +385,9 @@ async function unlock() {
 unlockButton.addEventListener("click", unlock);
 entryInput.addEventListener("keydown", (e) => { if (e.key === "Enter") unlock(); });
 keyInput.addEventListener("keydown", (e) => { if (e.key === "Enter") unlock(); });
+
+
+window.addEventListener("pagehide", () => {
+  keyInput.value = "";
+  clearResult();
+});

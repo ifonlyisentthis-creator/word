@@ -176,3 +176,11 @@ class VaultEntryDraft {
   final DateTime? scheduledAt;
   final String entryMode;
 }
+
+/// Keep the original UTC time and use February 28 in non-leap years.
+DateTime annualDelivery(DateTime first, int year) {
+  final utc = first.toUtc();
+  final lastDay = DateTime.utc(year, utc.month + 1, 0).day;
+  return DateTime.utc(year, utc.month, utc.day.clamp(1, lastDay), utc.hour,
+      utc.minute, utc.second, utc.millisecond, utc.microsecond);
+}
