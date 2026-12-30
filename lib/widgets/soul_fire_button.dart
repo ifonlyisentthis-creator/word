@@ -98,7 +98,16 @@ class _SoulFireButtonState extends State<SoulFireButton>
         HapticFeedback.heavyImpact();
         _flashController.forward(from: 0);
         widget.onConfirmed();
-        Future.delayed(const Duration(milliseconds: 1400), () {
+        final soften = widget.styleId == SoulFireStyleId.etherealOrb && !_reduceMotion;
+        Future.delayed(Duration(milliseconds: soften ? 900 : 1400), () async {
+          if (!mounted) return;
+          if (soften && !_reduceMotion) {
+            await _holdController.animateBack(
+              0,
+              duration: const Duration(milliseconds: 500),
+              curve: Curves.easeInOutCubic,
+            );
+          }
           if (mounted) {
             _flashController.reset();
             _holdController.reset();

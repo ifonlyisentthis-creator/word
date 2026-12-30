@@ -12,6 +12,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import '../models/app_theme.dart';
 
 import '../models/profile.dart';
+import '../models/vault_entry.dart' show deliveryCountdown;
 
 import '../services/account_service.dart';
 
@@ -143,7 +144,7 @@ class _GracePeriodCardState extends State<_GracePeriodCard> {
         ? '${days}d ${hours}h remaining'
         : hours > 0
         ? '${hours}h ${minutes}m remaining'
-        : '${minutes}m remaining';
+        : minutes > 0 ? '${minutes}m remaining' : '<1m remaining';
 
     // Progress: 0 = just executed, 1 = grace fully elapsed
     double progressValue = 1.0;
@@ -292,6 +293,16 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
 
   final ScrollController _scrollController = ScrollController();
+  Timer? _boundaryCheck;
+  DateTime? _lastBoundaryRefresh;
+
+  Future<void> _refreshDeliveryState() async {
+    if (!mounted || WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+    final hc = context.read<HomeController>();
+    if (hc.isLoading || hc.isBanned) return;
+    _lastBoundaryRefresh = DateTime.now();
+    await Future.wait([hc.autoCheckIn(), hc.refreshVaultStatus()]);
+  }
 
   final DateFormat _dateFormat = DateFormat('MMM d, yyyy');
 
@@ -300,10 +311,25 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
     super.initState();
 
     WidgetsBinding.instance.addObserver(this);
+    _boundaryCheck = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+      final hc = context.read<HomeController>();
+      final now = DateTime.now();
+      final wait = _lastBoundaryRefresh;
+      if (wait != null && now.difference(wait) < const Duration(minutes: 5)) return;
+      final due = hc.isScheduledMode
+          ? hc.nextScheduledAt?.isAfter(now) == false
+          : hc.hasVaultEntries && hc.profile?.isExpired == true;
+      if (hc.graceExpired || hc.deliveryInProgress || due) {
+        unawaited(_refreshDeliveryState());
+      }
+    });
   }
 
   @override
   void dispose() {
+    _boundaryCheck?.cancel();
     WidgetsBinding.instance.removeObserver(this);
 
     _scrollController.dispose();
@@ -317,7 +343,7 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
       // Delay so the lock screen appears first — prevents visible data refresh
       // behind the authentication gate.
       Future.delayed(const Duration(milliseconds: 800), () {
-        if (mounted) context.read<HomeController>().autoCheckIn();
+        if (mounted) unawaited(_refreshDeliveryState());
       });
     }
   }
@@ -466,7 +492,7 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
                       child: _TimerCard(
                         profile: profile,
                         dateFormat: _dateFormat,
-                        isLoading: controller.isLoading,
+                        isLoading: controller.isLoading || controller.deliveryInProgress,
                         errorMessage: controller.errorMessage,
                         isPro: isPro,
                         isLifetime: isLifetime,
@@ -498,6 +524,7 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
                                   styleId: tp.soulFireId,
                                   enabled:
                                       !isInGracePeriod &&
+                                      !controller.deliveryInProgress &&
                                       !controller.isLoading,
                                   onConfirmed: () async {
                                     final result = await controller
@@ -517,6 +544,9 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
                                         ));
                                         break;
                                       case CheckInResult.error:
+                                        ScaffoldMessenger.of(context).showSnackBar(
+                                          const SnackBar(content: Text('Check-in could not be confirmed. Refresh and try again.')),
+                                        );
                                         break;
                                     }
                                   },
@@ -938,24 +968,26 @@ class _TimerCardState extends State<_TimerCard> {
 
     final timerLabel = vaultEmpty
         ? '${resolvedProfile.timerDays} days'
-        : remaining.isNegative
+        : remaining <= Duration.zero
         ? 'Expired'
         : days > 0
-        ? '$days days'
+        ? (days == 1 ? '1 day' : '$days days')
         : hours > 0
         ? '${hours}h ${minutes}m'
-        : '${minutes}m remaining';
+        : minutes > 0 ? '${minutes}m remaining' : '<1m remaining';
 
     final timerSub = vaultEmpty
         ? null
-        : remaining.isNegative
-        ? 'Check in to reactivate'
+        : remaining <= Duration.zero
+        ? 'Awaiting delivery confirmation'
         : days > 0 && hours > 0
         ? '+ ${hours}h ${minutes}m'
         : null;
 
     final statusMessage = vaultEmpty
         ? 'Standby'
+        : remaining <= Duration.zero
+        ? 'Timer elapsed'
         : resolvedProfile.status.toLowerCase() == 'active'
         ? 'Protocol secure'
         : 'Protocol executed';
@@ -964,7 +996,7 @@ class _TimerCardState extends State<_TimerCard> {
     final activeColor = td.statusChipColor ?? theme.colorScheme.secondary;
     final statusColor = vaultEmpty
         ? Colors.white38
-        : resolvedProfile.status.toLowerCase() == 'active'
+        : remaining > Duration.zero && resolvedProfile.status.toLowerCase() == 'active'
         ? activeColor
         : theme.colorScheme.error;
 
@@ -1793,7 +1825,7 @@ class _HowItWorksStep extends StatelessWidget {
   }
 }
 
-class _TimeCapsuleCard extends StatelessWidget {
+class _TimeCapsuleCard extends StatefulWidget {
   const _TimeCapsuleCard({
     required this.theme,
     required this.controller,
@@ -1805,6 +1837,31 @@ class _TimeCapsuleCard extends StatelessWidget {
   final HomeController controller;
   final bool isPro;
   final bool isLifetime;
+
+  @override
+  State<_TimeCapsuleCard> createState() => _TimeCapsuleCardState();
+}
+
+class _TimeCapsuleCardState extends State<_TimeCapsuleCard> {
+  Timer? _clock;
+
+  @override
+  void initState() {
+    super.initState();
+    _clock = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (mounted && widget.controller.nextScheduledAt != null &&
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+          ModalRoute.of(context)?.isCurrent == true) {
+        setState(() {});
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _clock?.cancel();
+    super.dispose();
+  }
 
   /// Progress for the next delivery: 1.0 = just created, 0.0 = delivery imminent.
   /// Based on time remaining from now to scheduled delivery.
@@ -1820,31 +1877,30 @@ class _TimeCapsuleCard extends StatelessWidget {
   }
 
   String _nextDeliveryLabel(DateTime? nextAt) {
+    if (widget.controller.deliveryInProgress) return 'Sending';
     if (nextAt == null) return 'No deliveries scheduled';
-    final now = DateTime.now();
-    final diff = nextAt.difference(now);
-    if (diff.isNegative) return 'Delivering soon';
-    if (diff.inDays > 1) return '${diff.inDays} days';
-    if (diff.inDays == 1) return 'Tomorrow';
-    if (diff.inHours > 1) return '${diff.inHours}h ${diff.inMinutes.remainder(60)}m';
-    if (diff.inMinutes > 1) return '${diff.inMinutes}m';
-    return 'Delivering soon';
+    return deliveryCountdown(nextAt, DateTime.now());
   }
 
   @override
   Widget build(BuildContext context) {
     final flutterTheme = Theme.of(context);
     final primary = flutterTheme.colorScheme.primary;
-    final maxEntries = VaultController.maxEntriesFor(isPro: isPro, isLifetime: isLifetime);
+    final controller = widget.controller;
+    final maxEntries = VaultController.maxEntriesFor(
+      isPro: widget.isPro, isLifetime: widget.isLifetime,
+    );
     final entryCount = controller.vaultEntryCount;
     final sentCount = controller.sentEntryCount;
     final nextAt = controller.nextScheduledAt;
     final nextCount = controller.nextScheduledCount;
-    final hasEntries = entryCount > 0;
+    final hasEntries = entryCount > 0 || controller.deliveryInProgress;
 
     final td = context.watch<ThemeProvider>().themeData;
     final activeColor = td.statusChipColor ?? flutterTheme.colorScheme.secondary;
-    final statusLabel = !hasEntries ? 'STANDBY' : 'CAPSULES SEALED';
+    final statusLabel = controller.deliveryInProgress
+        ? 'SENDING'
+        : !hasEntries ? 'STANDBY' : 'CAPSULES SEALED';
     final statusColor = !hasEntries ? Colors.white38 : activeColor;
 
     return _SurfaceCard(
@@ -1923,7 +1979,7 @@ class _TimeCapsuleCard extends StatelessWidget {
                       maxLines: 1,
                     ),
                   ),
-                  if (nextAt != null) ...[
+                  if (nextAt != null && !controller.deliveryInProgress && nextAt.isAfter(DateTime.now())) ...[
                     const SizedBox(width: 8),
                     Text(
                       nextCount > 1 ? '$nextCount deliveries' : 'next delivery',
@@ -1949,7 +2005,8 @@ class _TimeCapsuleCard extends StatelessWidget {
             const SizedBox(height: 12),
 
             // Stats row
-            Row(
+            Wrap(
+              runSpacing: 6,
               children: [
                 _CapsuleStatChip(
                   icon: Icons.lock_outline,

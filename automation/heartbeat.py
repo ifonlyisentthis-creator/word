@@ -412,9 +412,13 @@ def _post_json_with_retries(
             response
         ):
             return response
-        if _is_retryable_http_status(response.status_code) and attempt < len(
-            HTTP_RETRY_DELAYS_SECONDS
-        ):
+        retryable = _is_retryable_http_status(response.status_code)
+        if response.status_code == 409 and idempotency_key:
+            try:
+                retryable = response.json().get("name") == "concurrent_idempotent_requests"
+            except (ValueError, AttributeError):
+                pass
+        if retryable and attempt < len(HTTP_RETRY_DELAYS_SECONDS):
             base_delay = HTTP_RETRY_DELAYS_SECONDS[attempt]
             delay = base_delay + random.uniform(0, base_delay * 0.25)
             retry_after = getattr(response, "headers", {}).get("Retry-After", "")
@@ -1250,31 +1254,65 @@ def mark_entries_complete(client, user_id, ids, token, kind, year) -> None:
                 return
         except Exception:
             # The transaction may have committed before a transport timeout.
-            rows = (
-                client.table("vault_entries")
-                .select("id,status,last_sent_year")
-                .eq("user_id", user_id)
-                .in_("id", ids)
-                .execute()
-                .data
-                or []
-            )
-            if kind == "destroy" and not rows:
-                return
-            if (
-                kind != "destroy"
-                and len(rows) == len(ids)
-                and all(
-                    r["status"] == "sent"
-                    if kind != "recurring"
-                    else r["last_sent_year"] == year
-                    for r in rows
+            try:
+                rows = (
+                    client.table("vault_entries")
+                    .select("id,status,last_sent_year")
+                    .eq("user_id", user_id)
+                    .in_("id", ids)
+                    .execute()
+                    .data
+                    or []
                 )
-            ):
-                return
+                if kind == "destroy" and not rows:
+                    return
+                if (
+                    kind != "destroy"
+                    and len(rows) == len(ids)
+                    and all(
+                        r["status"] == "sent"
+                        if kind != "recurring"
+                        else r["last_sent_year"] == year
+                        for r in rows
+                    )
+                ):
+                    return
+            except Exception:
+                # A read can time out too. Continue retrying the fenced commit.
+                pass
         if attempt < 2:
             time.sleep(1)
     raise RuntimeError("Delivery acknowledgement could not be committed")
+
+
+def reconcile_accepted(client):
+    """Recover provider acknowledgements without submitting the email again."""
+    cursor = None
+    while True:
+        query = (
+            client.table("vault_entries")
+            .select("id,user_id,delivery_claim,entry_mode,scheduled_at,recurring_pending_year")
+            .eq("status", "sending")
+            .eq("delivery_accepted", True)
+            .order("id")
+            .limit(100)
+        )
+        if cursor:
+            query = query.gt("id", cursor)
+        rows = query.execute().data or []
+        if not rows:
+            return
+        for row in rows:
+            cursor = row["id"]
+            kind = ("recurring" if row["entry_mode"] == "recurring"
+                    else "scheduled" if row.get("scheduled_at") else "vault")
+            try:
+                mark_entries_complete(
+                    client, row["user_id"], [cursor], row["delivery_claim"], kind,
+                    row.get("recurring_pending_year") or 0,
+                )
+            except Exception:
+                _record_error(f"Delivery confirmation pending for {cursor}")
 
 
 def requeue_stale_sending_entries(client, now: datetime) -> int:
@@ -1283,10 +1321,33 @@ def requeue_stale_sending_entries(client, now: datetime) -> int:
         client.table("vault_entries")
         .update({"status": "active", "delivery_claim": None})
         .eq("status", "sending")
+        .eq("delivery_accepted", False)
         .lt("updated_at", cutoff)
         .execute()
     )
     return len(result.data or [])
+
+
+def _annual_cycle(entry: dict, now: datetime) -> int | None:
+    """Keep the same cycle across retries and the UTC year boundary."""
+    if entry.get("entry_mode") != "recurring":
+        return None
+    scheduled = parse_iso(entry.get("scheduled_at"))
+    if scheduled is None or scheduled > now:
+        return None
+    last = int(entry.get("last_sent_year") or 0)
+    pending = entry.get("recurring_pending_year")
+    years = (int(pending),) if pending is not None else (now.year, now.year - 1)
+    for year in years:
+        if year < scheduled.year or year <= last or year > now.year:
+            continue
+        day = min(scheduled.day, calendar.monthrange(year, scheduled.month)[1])
+        due = scheduled.replace(year=year, day=day)
+        if due <= now and (
+            pending is not None or year == now.year or now - due <= timedelta(days=7)
+        ):
+            return year
+    return None
 
 
 def _is_due(entry: dict, kind: str, now: datetime) -> bool:
@@ -1295,15 +1356,10 @@ def _is_due(entry: dict, kind: str, now: datetime) -> bool:
         return False
     if kind == "vault":
         return not entry.get("scheduled_at")
+    if kind == "recurring":
+        return _annual_cycle(entry, now) is not None
     scheduled = parse_iso(entry.get("scheduled_at"))
-    if scheduled is None or scheduled > now:
-        return False
-    if kind == "scheduled":
-        return True
-    if int(entry.get("last_sent_year") or 0) >= now.year:
-        return False
-    day = min(scheduled.day, calendar.monthrange(now.year, scheduled.month)[1])
-    return now >= scheduled.replace(year=now.year, day=day)
+    return kind == "scheduled" and scheduled is not None and scheduled <= now
 
 
 def _verify_entry(entry, profile, keys, server_secret):
@@ -1377,7 +1433,7 @@ def _deliver(
     """Each claim is fenced by a random token. Only committed deliveries count."""
     uid = profile["id"]
     token = str(uuid.uuid4())
-    pending, keys = [], {}
+    keys = {}
     failures = delivered = 0
 
     def notify(entry, action):
@@ -1397,8 +1453,10 @@ def _deliver(
     for entry in entries:
         eid = entry.get("id")
         claimed = False
+        verifying = False
         try:
-            if not _is_due(entry, kind, now):
+            year = _annual_cycle(entry, now) if kind == "recurring" else now.year
+            if year is None or (kind != "recurring" and not _is_due(entry, kind, now)):
                 continue
             action = entry.get("action_type")
             if action not in ("send", "destroy") or (
@@ -1406,14 +1464,24 @@ def _deliver(
             ):
                 raise ValueError("Invalid delivery action")
             if action == "send" and _resend_quota_exhausted:
+                # Even when we cannot call Resend, remember the due year before
+                # midnight. CAS prevents attaching a retry to a newer revision.
+                if kind == "recurring" and entry.get("recurring_pending_year") is None:
+                    (client.table("vault_entries")
+                     .update({"recurring_pending_year": year})
+                     .eq("id", eid).eq("user_id", uid).eq("entry_mode", "recurring")
+                     .eq("status", "active").eq("updated_at", entry["updated_at"])
+                     .execute())
                 continue
             claimed = claim_entry_for_sending(
-                client, profile, entry, token, kind, now.year
+                client, profile, entry, token, kind, year
             )
             if not claimed:
                 continue
+            verifying = True
             if action == "destroy":
                 _verify_entry(entry, profile, keys, server_secret)
+                verifying = False
                 mark_entries_complete(client, uid, [eid], token, "destroy", now.year)
                 _increment("entries_destroyed")
                 notify(entry, action)
@@ -1421,53 +1489,51 @@ def _deliver(
             payload = _prepare_email(
                 entry, profile, keys, server_secret, viewer_base_url, from_email
             )
-            pending.append((entry, payload))
         except Exception as exc:
             if claimed:
                 release_entry_lock(client, eid, token)
-                failures += 1
+                if verifying:
+                    failures += 1
             _record_error(
                 f"Entry {eid} preserved during {kind} processing ({type(exc).__name__})"
             )
-    pending.sort(key=lambda pair: pair[0]["id"])
-    for start in range(0, len(pending), RESEND_BATCH_LIMIT):
-        chunk = pending[start : start + RESEND_BATCH_LIMIT]
-        ids = [entry["id"] for entry, _ in chunk]
-        cycle = now.year if kind == "recurring" else 0
-        digest = hashlib.sha256("|".join(ids).encode()).hexdigest()
+            continue
+
+        # Isolate each recipient. A new due item, a rejected address or a
+        # partial claim must never change another letter's retry identity.
+        cycle = year if kind == "recurring" else 0
+        digest = hashlib.sha256(eid.encode()).hexdigest()
         try:
             send_batch_emails(
-                resend_key,
-                [payload for _, payload in chunk],
-                idempotency_key=f"{kind}-{cycle}-{digest}",
+                resend_key, [payload], idempotency_key=f"{kind}-{cycle}-{digest}",
             )
         except Exception as exc:
-            _increment("emails_failed", len(ids))
-            _record_error(f"Delivery deferred for {uid} ({type(exc).__name__})")
-            for eid in ids:
-                release_entry_lock(client, eid, token)
+            _increment("emails_failed")
+            _record_error(f"Delivery deferred for {eid} ({type(exc).__name__})")
+            release_entry_lock(client, eid, token)
             continue
-        _increment("emails_sent", len(ids))
+        _increment("emails_sent")
         try:
-            mark_entries_complete(client, uid, ids, token, kind, now.year)
+            mark_entries_complete(client, uid, [eid], token, kind, year)
         except Exception:
-            # Never immediately re-send acknowledged email. Stale claim recovery
-            # reuses the same batch identity if the DB really failed to commit.
-            _record_error(
-                f"Provider accepted batch {digest} but commit is uncertain for {uid}"
-            )
+            # If the normal commit failed but the DB is reachable, retain the
+            # receipt on this claim. Stale recovery must never requeue it.
+            try:
+                (client.table("vault_entries")
+                 .update({"delivery_accepted": True})
+                 .eq("id", eid).eq("user_id", uid)
+                 .eq("status", "sending").eq("delivery_claim", token).execute())
+            except Exception:
+                _record_error(f"Could not persist provider receipt for {eid}")
+            _record_error(f"Provider accepted {eid} but commit is uncertain for {uid}")
             continue
-        delivered += len(ids)
-        _increment(
-            {
-                "vault": "entries_delivered",
-                "scheduled": "scheduled_delivered",
-                "recurring": "recurring_sent",
-            }[kind],
-            len(ids),
-        )
-        for entry, _ in chunk:
-            notify(entry, "send")
+        delivered += 1
+        _increment({
+            "vault": "entries_delivered",
+            "scheduled": "scheduled_delivered",
+            "recurring": "recurring_sent",
+        }[kind])
+        notify(entry, "send")
     if failures:
         _try_send_tampering_notification(
             client=client,
@@ -1881,7 +1947,7 @@ def handle_subscription_downgrade(
 ENTRY_FIELDS = (
     "id,user_id,title,action_type,data_type,status,payload_encrypted,recipient_email_encrypted,"
     "data_key_encrypted,hmac_signature,signing_key_encrypted,audio_file_path,is_zero_knowledge,"
-    "scheduled_at,entry_mode,last_sent_year,updated_at"
+    "scheduled_at,entry_mode,last_sent_year,recurring_pending_year,updated_at"
 )
 
 
@@ -1894,7 +1960,7 @@ def _profile_entries(client, profiles, now):
         query = (
             client.table("vault_entries")
             .select(
-                "id,user_id,entry_mode,scheduled_at,data_type,action_type,last_sent_year,updated_at"
+                "id,user_id,entry_mode,scheduled_at,data_type,action_type,last_sent_year,recurring_pending_year,updated_at"
             )
             .eq("status", "active")
             .in_("user_id", list(owners))
@@ -2129,6 +2195,7 @@ def _run() -> int:
     processed_profiles = processed_entries = 0
     fcm = build_fcm_context(os.getenv("FIREBASE_SERVICE_ACCOUNT_JSON", ""))
     minted = start_time
+    reconcile_accepted(client)
     requeue_stale_sending_entries(client, datetime.now(timezone.utc))
     workers = max(1, min(16, int(os.getenv("HEARTBEAT_WORKERS") or "8")))
 

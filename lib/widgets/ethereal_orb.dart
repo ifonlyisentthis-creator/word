@@ -111,6 +111,7 @@ class _OrbScene {
     ..close();
 
   void _glint(Offset p, double r, Color light) {
+    if (r <= .001) return;
     _glow(p, r * 2.4, light, .45);
     canvas.save();
     canvas.translate(p.dx, p.dy);
@@ -123,6 +124,7 @@ class _OrbScene {
     final body = .964 + .036 * breath - .035 * math.sin(hold * math.pi);
     final pulse = math.sin(math.pi * flash);
     _glow(_center, 119, iris, .43 + heat * .2);
+    if (!miniature) _halo();
     canvas.save();
     canvas.scale(body + .045 * pulse);
     _orbit(front: false);
@@ -132,9 +134,12 @@ class _OrbScene {
     _glow(const Offset(-52, -49), 68, sky, .62);
     _glow(const Offset(42, 58), 57, rose, .66);
     _glow(const Offset(2, -3), 57, iris, .44);
+    _glow(Offset(-20 + 7 * math.sin(phase), 62), 37, sky, .39);
+    _glow(Offset(45, -38 + 5 * math.cos(phase)), 34, violet, .33);
     if (!miniature) _stars();
     _aurora();
     _heart();
+    if (!miniature) _embers();
     _reflections();
     canvas.restore();
     _rim();
@@ -144,8 +149,54 @@ class _OrbScene {
     if (!miniature) {
       _glint(Offset(-65, -65 + 2 * math.sin(phase)), 5.4 + 1.4 * breath, ice);
       _glint(const Offset(71, 55), 3.5 + breath, rose);
-      if (hold > 0) _progress();
+      if (hold > 0 && flash < 1) _progress();
       if (flash > 0 && flash < 1) _bloom();
+    }
+  }
+
+  // Feathered light just beyond the glass. The outer specks follow the
+  // same six-second loop as the two satellites without popping at its seam.
+  void _halo() {
+    const field = Rect.fromLTRB(-116, -116, 116, 116);
+    canvas.drawCircle(
+      _center,
+      116,
+      Paint()
+        ..shader = RadialGradient(
+          colors: [
+            _clear,
+            iris.withValues(alpha: .34 + .12 * breath),
+            violet.withValues(alpha: .12),
+            _clear,
+          ],
+          stops: const [.56, .68, .78, 1],
+        ).createShader(field),
+    );
+    final paint = Paint();
+    for (int i = 0; i < 40; i++) {
+      final wave = math.cos(phase + 1.61 * i);
+      final a = 2.39996323 * i + .026 * wave;
+      final d = 87 + 26 * ((i * .37) % 1) + 1.5 * wave;
+      final star = Offset(d * math.cos(a), d * math.sin(a));
+      paint.color = (i.isEven ? ice : violet).withValues(
+        alpha: .38 + .28 * wave,
+      );
+      canvas.drawCircle(star, .35 + .19 * (i % 3), paint);
+    }
+  }
+
+  // Rising light fades at both ends of its path, even when held mid-cycle.
+  void _embers() {
+    final paint = Paint()..blendMode = BlendMode.plus;
+    for (int i = 0; i < 12; i++) {
+      final t = (phase / _tau * (1 + i % 2) + i * .618) % 1;
+      final light = math.sin(math.pi * t);
+      final x =
+          (i.isEven ? 1 : -1) * (6 + (i % 5) * 4.5) +
+          (5 + 2 * heat) * math.sin(_tau * t + i);
+      final y = -6 - 60 * t;
+      paint.color = (i % 3 == 0 ? rose : ice).withValues(alpha: light * .88);
+      canvas.drawCircle(Offset(x, y), (.65 + .25 * (i % 4)) * light, paint);
     }
   }
 
@@ -255,6 +306,7 @@ class _OrbScene {
   // breathe out of phase to keep the silhouette fluid.
   void _heart() {
     final sway = 3.3 * math.sin(phase);
+    final tip = -48 - 2 * breath + 1.4 * math.sin(2 * phase);
     final lift = 2 * math.cos(phase);
     canvas.save();
     canvas.translate(0, lift);
@@ -263,7 +315,7 @@ class _OrbScene {
     final flame = Path()
       ..moveTo(0, 32)
       ..cubicTo(-23, 31, -34, 9, -16, -13)
-      ..cubicTo(-5, -27, 3 + sway, -30, 3 + sway, -49)
+      ..cubicTo(-5, -27, 3 + sway, -30, 3 + sway, tip)
       ..cubicTo(20 + sway, -31, 6, -18, 17, -8)
       ..cubicTo(22, -3, 23, -11, 23, -15)
       ..cubicTo(37, 11, 22, 32, 0, 32)
@@ -288,11 +340,11 @@ class _OrbScene {
         ).createShader(bounds),
     );
     final fold = Path()
-      ..moveTo(3 + sway, -49)
+      ..moveTo(3 + sway, tip)
       ..cubicTo(12 + sway, -20, -27, -3, -9, 23)
       ..cubicTo(-2, 33, 15, 30, 22, 20)
       ..cubicTo(5, 46, -35, 26, -22, 0)
-      ..cubicTo(-15, -17, 5 + sway, -25, 3 + sway, -49)
+      ..cubicTo(-15, -17, 5 + sway, -25, 3 + sway, tip)
       ..close();
     canvas.drawPath(
       fold,
@@ -438,7 +490,7 @@ class _OrbScene {
   void _orbit({required bool front}) {
     canvas.save();
     canvas.rotate(_tilt + .055 * math.sin(phase));
-    final height = 24 + 4 * math.cos(phase);
+    final height = 37 + 3 * math.cos(phase);
     final oval = Rect.fromCenter(
       center: _center,
       width: 218,
@@ -482,34 +534,49 @@ class _OrbScene {
   void _progress() {
     const bounds = Rect.fromLTRB(-94, -94, 94, 94);
     final angle = _tau * hold;
+    final visibility =
+        Curves.easeOut.transform((hold / .055).clamp(0.0, 1.0)) *
+        (1 - Curves.easeInOut.transform(flash));
     canvas.drawCircle(
       _center,
       94,
-      _stroke(1)..color = _white.withValues(alpha: .17 * hold),
+      _stroke(1)..color = _white.withValues(alpha: .17 * hold * visibility),
     );
     canvas.drawArc(
       bounds,
       -math.pi / 2,
       angle,
       false,
-      _stroke(2.1)
+      _stroke(2.1 * visibility)
         ..shader = SweepGradient(
           transform: const GradientRotation(-math.pi / 2),
-          colors: [ice, violet, rose, _white, ice],
+          colors: [
+            ice,
+            violet,
+            rose,
+            _white,
+            ice,
+          ].map((color) => color.withValues(alpha: visibility)).toList(),
         ).createShader(bounds),
     );
-    _glint(Offset(94 * math.sin(angle), -94 * math.cos(angle)), 5.6, _white);
+    _glint(
+      Offset(94 * math.sin(angle), -94 * math.cos(angle)),
+      5.6 * visibility,
+      _white,
+    );
   }
 
   void _bloom() {
     final t = Curves.easeOutCubic.transform(flash);
+    final light =
+        (1 - flash) * Curves.easeOut.transform((flash * 7).clamp(0.0, 1.0));
     canvas.drawCircle(
       _center,
       78 + 39 * t,
-      _stroke(2 - t)..color = ice.withValues(alpha: (1 - flash) * .72),
+      _stroke(2 - t)..color = ice.withValues(alpha: light * .72),
     );
-    _glow(_center, 115, _white, .55 * (1 - flash));
-    final paint = Paint()..color = _white.withValues(alpha: 1 - flash);
+    _glow(_center, 115, _white, .52 * light);
+    final paint = Paint()..color = _white.withValues(alpha: light);
     for (int i = 0; i < 28; i++) {
       final a = i * _tau / 28;
       final d = 64 + t * (34 + 17 * math.sin(i * 11));

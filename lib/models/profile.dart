@@ -118,7 +118,21 @@ class Profile {
 
   int get remainingDays => timeRemaining.isNegative ? 0 : timeRemaining.inDays;
 
-  bool get isExpired => timeRemaining.isNegative;
+  bool get isExpired => timeRemaining <= Duration.zero;
 
   bool get isScheduledMode => appMode == 'scheduled';
+}
+
+/// Always reconcile the first press with the server. For subsequent presses
+/// both timestamps refer to actual check-ins, never to a local button press.
+bool shouldRequestCheckIn({
+  required DateTime now,
+  DateTime? serverLastCheckIn,
+  DateTime? sessionLastWriteAt,
+}) {
+  const cooldown = Duration(hours: 12);
+  return sessionLastWriteAt == null ||
+      (now.difference(sessionLastWriteAt) >= cooldown &&
+          (serverLastCheckIn == null ||
+              now.difference(serverLastCheckIn) >= cooldown));
 }

@@ -29,6 +29,34 @@ void main() {
     return view.painter! as EtherealOrbPainter;
   }
 
+  testWidgets('one uninterrupted hold emits exactly one check-in', (
+    tester,
+  ) async {
+    var signals = 0;
+    await tester.pumpWidget(
+      render(() {
+        signals++;
+      }),
+    );
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.byType(SoulFireButton)),
+    );
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 1850)),
+    );
+    await tester.pump(const Duration(milliseconds: 1850));
+    expect(signals, 1);
+    await tester.pump(const Duration(milliseconds: 900));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(painter(tester).hold.value, inExclusiveRange(0, 1));
+    await tester.pump(const Duration(milliseconds: 300));
+    await gesture.up();
+    expect(signals, 1);
+    expect(painter(tester).hold.value, 0);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('orb tracks a single finger and cancels an interrupted hold', (
     tester,
   ) async {

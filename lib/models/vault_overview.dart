@@ -4,6 +4,7 @@ class VaultOverview {
   const VaultOverview({
     this.occupied = 0,
     this.active = 0,
+    this.sending = 0,
     this.sent = 0,
     this.nextAt,
     this.nextCreatedAt,
@@ -12,6 +13,7 @@ class VaultOverview {
 
   final int occupied;
   final int active;
+  final int sending;
   final int sent;
   final DateTime? nextAt;
   final DateTime? nextCreatedAt;
@@ -19,6 +21,7 @@ class VaultOverview {
 
   factory VaultOverview.fromRows(List<Map<String, dynamic>> rows) {
     var active = 0;
+    var sending = 0;
     var sent = 0;
     var nextCount = 0;
     DateTime? next;
@@ -26,6 +29,7 @@ class VaultOverview {
     for (final row in rows) {
       if (row['entry_mode'] == 'recurring') continue;
       if (row['status'] == 'sent') sent++;
+      if (row['status'] == 'sending') sending++;
       if (row['status'] != 'active') continue;
       active++;
       final date = DateTime.tryParse(
@@ -49,6 +53,7 @@ class VaultOverview {
     return VaultOverview(
       occupied: rows.length,
       active: active,
+      sending: sending,
       sent: sent,
       nextAt: next,
       nextCreatedAt: created,

@@ -4,11 +4,17 @@
 
 Run [migration 85](../supabase/sql_85_independent_forever_letters.sql) after 84 to allow Guardian Vault and Time Capsule switches with only Forever Letters. The migration updates functions and triggers without rewriting existing messages. Standard entries continue to block switching while active, sending or retained. Forever Letters share plan capacity but keep their annual delivery dates and do not affect the Guardian timer. The home screen now separates that shared capacity from standard entry counts and the next scheduled delivery.
 
-The Ethereal Orb now draws a glass flame, moving light ribbons, orbiting sparks and a gold hold transition. A single animation painter drives the Home view and the customization thumbnail. Idle movement respects reduced motion. Leaving the app or disabling the button interrupts a hold.
+Then run [migration 86](../supabase/sql_86_timer_and_grace.sql) before deploying the worker. This version expects two new columns on vault_entries. The SQL serializes check-ins and timer changes with delivery claims. It protects grace, respects account deletion and mode changes, and uses the server timestamp for the 12-hour manual check-in cooldown. A genuine timer adjustment starts a new cycle. Retrying an unchanged setting preserves the running timer. Guardian and capsule recipient access expires after at most 720 hours from confirmed delivery. A Forever Letter has no grace period.
+
+The worker keeps a stable retry identity for each entry and annual cycle, including attempts across New Year. If the provider accepted a message but the database did not confirm the write, a saved receipt prevents stale-lock recovery from sending it again. See the [worker guide](../automation/README.md) for recovery limits. The app keeps unconfirmed deliveries visible, refreshes overdue timers and counts, and shows the actual delivery date. Secure drafts now belong to one account and mode. Older unscoped drafts have no verified owner and are left untouched without automatic restoration.
+
+The Ethereal Orb now draws a glass flame, moving light ribbons, orbiting sparks and a gold hold transition. A single animation painter drives the Home view and the customization thumbnail. Idle movement respects reduced motion. Leaving the app or disabling the button interrupts a hold. A completed hold fades back to idle. The outer halo, rising embers and glass highlights use bounded gradients.
+
+![Ethereal Orb in three idle and three hold states](ethereal-orb.png)
 
 ## Production changes on 30 December 2026
 
-The release moves from 1.1.7+20 to 1.1.8+21. [Migration 84](../supabase/sql_84_delivery_safety.sql) is applied to the linked AfterWord production project. Skip the migration step for this project. The updated mobile app, web assets, Edge Functions and delivery worker still require deployment. No live messages were sent as part of the tests.
+The release moves from 1.1.7+20 to 1.1.8+21. [Migration 84](../supabase/sql_84_delivery_safety.sql) is applied to the linked AfterWord production project. Skip 84 on this project. The two follow-up migrations above were tested locally and still require deployment. The updated mobile app, web assets, Edge Functions and delivery worker still require deployment. No live messages were sent as part of the tests.
 
 1. Paused GitHub Heartbeat and Keepalive and the separate nightly Supabase cleanup job. Verified zero active delivery locks, a private audio bucket and RLS on every public table.
 2. Rehearsed the upgrade twice with rollback. The second rehearsal included the replacement for the legacy nightly cleanup routine. Applied the upgrade and verified its success marker. Retired a duplicate audio trigger under its production name after verifying its replacement was enabled. The migration includes both historical trigger names.
@@ -61,7 +67,7 @@ Follow the [release checklist](release_checklist.md). Preserve the existing SERV
 
 ### Python automation and capacity
 
-- Consolidate standard, scheduled and annual delivery into one implementation. Use deterministic email batch identifiers, validate unique provider acknowledgements, retry transient requests, distinguish quota exhaustion from throttling, and leave uncertain commits for reconciliation. Protect claims with random tokens. A retry cannot complete a newer worker's claim.
+- Consolidate standard, scheduled and annual delivery into one implementation. Use deterministic identifiers per message and cycle, validate provider acknowledgements, retry transient requests, distinguish quota exhaustion from throttling, and leave uncertain commits for reconciliation. Protect claims with random tokens. A retry cannot complete a newer worker's claim.
 - Verify HMAC before sending or destroying. New signatures cover the entry ID, action, encrypted data key, encrypted payload and encrypted recipient. Check the exact unwrapped delivery key size and recipient address. Escape email fields and avoid logging provider payloads or plaintext secrets.
 - Scan active and inactive profiles by stable ID using pages of 100. Load summaries first, retrieve full encrypted data only for due work and re-page when an API response is truncated. Bound concurrency, use thread-local clients and pace outbound email requests. Defaults are eight workers and eight Resend requests per second per process.
 - Send the most urgent applicable push after an outage. Preserve pending downgrade notifications for retry. Prioritize stale destructive downgrades during bounded subscription checks and retain the existing plan when provider data is inconclusive.
@@ -77,20 +83,20 @@ Follow the [release checklist](release_checklist.md). Preserve the existing SERV
 
 | Local check | Result | Coverage boundary |
 | --- | --- | --- |
-| Dart analysis of lib and test | No issues | SDK provided by the local Flutter installation |
-| Flutter tests | 80 passed | Compiled all five test files and ran them directly with Flutter's engine tester because the usual runner could not open its local socket |
-| Python unit and scenario tests | 99 passed | Python 3.10, cached cryptography 49 and requests 2.32.5, simulated external services and optional client stubs |
+| Dart analysis | No issues in the 12 changed Dart files | Follow-up analysis used recovered local package sources and restored provider and record export lists. The full clean analysis on a connected checkout remains a release check |
+| Flutter tests | 88 passed | Compiled all five test files and ran them directly with Flutter's engine tester because the usual runner could not open its local socket |
+| Python unit and scenario tests | 107 passed | Python 3.12.14, cached cryptography 50.0.2 and requests 2.32.5, simulated external services and optional client stubs |
 | Web and Edge Functions | 4 passed | Node with real Web Crypto, simulated network responses and a minimal viewer DOM |
-| PostgreSQL integration | 1 passed | PGlite in memory, representative pre-upgrade tables, selected existing triggers and policies, migration applied twice, role and lifecycle assertions |
+| PostgreSQL integration | 1 passed | PGlite in memory, representative pre-upgrade tables, selected existing triggers and policies, migrations 84, 85 and 86 each applied twice, role and lifecycle assertions |
 | Build and static checks | Passed | Offline npm ci, static web build, JavaScript syntax checks, Ruff on the worker and safety tests, git diff whitespace check |
 
-All 184 automated tests passed across the release and follow-up checks. The PostgreSQL test exercises permissions, signing key changes, mode switches, stale revisions, competing claims, expiry, downgrades, destruction, account cleanup and admin authorization. It covers the legacy cron entry point and production audio trigger name. The competing claims ran in sequence in one database session. The test does not establish lock behavior under concurrent production connections.
+All 200 automated tests passed across the release and follow-up checks. The PostgreSQL test exercises permissions, signing key changes, mode switches, stale revisions, competing claims, expiry, downgrades, destruction, account cleanup and admin authorization. It covers the legacy cron entry point and production audio trigger name. The competing claims ran in sequence in one database session. The test does not establish lock behavior under concurrent production connections.
 
 ### Capacity result
 
 The PostgreSQL integration test also created 5,000 synthetic profiles and 5,000 due entries in an isolated database. It verified 5,000 successful claims and 5,000 completions, then checked all 5,000 profiles and delivery states. These are batch correctness checks in one session. Real concurrent load, device rendering speed and provider throughput remain unmeasured.
 
-The simulation supplied 5,000 due profiles with one message each. It recorded 5,000 distinct accepted delivery identifiers and 5,000 unique successful profile commits using 346 simulated read requests. It exercised the real worker pool, metadata decryption, signature checks, pagination and message preparation. It simulated database calls, provider responses and commit operations and bypassed live request pacing. The read count excludes claims, writes and provider requests.
+The simulation supplied 5,000 due profiles with one message each. It recorded 5,000 distinct accepted delivery identifiers and 5,000 unique successful profile commits using 347 simulated read requests. It exercised the real worker pool, metadata decryption, signature checks, pagination and message preparation. It simulated database calls, provider responses and commit operations and bypassed live request pacing. The read count excludes claims, writes and provider requests.
 
 At eight email requests per second, 5,000 separate one-recipient requests require at least 625 seconds, or 10 minutes 25 seconds, before network delays, retries, warnings or other traffic. A 15-minute interval leaves limited headroom. Check the actual provider limits and run the staging load exercise before promising capacity for thousands of simultaneous users.
 
@@ -98,5 +104,5 @@ At eight email requests per second, 5,000 separate one-recipient requests requir
 
 - Package registry access was restricted in the local shell. The updated Python pins, full online advisory checks, current registry-wide dependency status and native builds still need connected CI. The local tests do not certify the absence of vulnerabilities.
 - Android build verification stopped at Gradle distribution download because services.gradle.org did not resolve. iOS requires macOS, Xcode, the matching Firebase plist and callback scheme. Validate OAuth redirects, billing sandbox, FCM, email deliverability, admin controls and physical device behavior. The isolated tests do not validate inbox receipt.
-- Provider acceptance and database commits are separate operations. Recheck receipts before retrying an uncertain batch. A changed batch or a retry after the provider's idempotency window can duplicate mail.
+- Provider acceptance and database commits are separate operations. If both the confirmation and receipt write fail, recheck provider logs. A retry after the provider's 24-hour idempotency window can duplicate mail.
 - Monitor missing legacy signing keys, malformed legacy audio paths, pending account deletion and provider outages. If owners cannot recover an original key, preserve their data and investigate. Never bypass validation or roll back to the old worker against v2 messages.

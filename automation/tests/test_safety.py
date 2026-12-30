@@ -233,10 +233,11 @@ class SafetyTests(unittest.TestCase):
         mark.assert_called_once()
         self.assertEqual(mark.call_args.args[2], [e["id"]])
 
-    def test_scheduled_and_annual_commit_only_after_provider_ack(self):
-        for kind in ("scheduled", "recurring"):
+    def test_all_modes_commit_only_after_provider_ack(self):
+        for kind in ("vault", "scheduled", "recurring"):
             p, e = fixture("test", "recurring" if kind == "recurring" else "standard")
-            e["scheduled_at"] = "2024-02-29T12:00:00Z"
+            if kind != "vault":
+                e["scheduled_at"] = "2024-02-29T12:00:00Z"
             with (
                 patch.object(hb, "claim_entry_for_sending", return_value=True),
                 patch.object(hb, "release_entry_lock") as release,
@@ -314,6 +315,147 @@ class SafetyTests(unittest.TestCase):
                 hb.handle_subscription_downgrade(client, p, [], "rk", "from@x.co", NOW)
             )
         send.assert_not_called()
+
+    def test_failed_new_year_delivery_keeps_cycle_and_key(self):
+        p, e = fixture("year", "recurring")
+        e["scheduled_at"] = "2026-12-31T23:59:59Z"
+        due = hb.parse_iso(e["scheduled_at"])
+        jan = hb.parse_iso("2027-01-01T00:05:00Z")
+        self.assertEqual(hb._annual_cycle(e, jan), 2026)
+        self.assertIsNone(hb._annual_cycle({**e, "last_sent_year": 2026}, jan))
+        self.assertIsNone(hb._annual_cycle(e, NOW))
+        with (
+            patch.object(hb, "claim_entry_for_sending", return_value=True),
+            patch.object(hb, "release_entry_lock"),
+            patch.object(hb, "send_batch_emails", side_effect=[TimeoutError(), [{"id": "ok"}]]) as send,
+            patch.object(hb, "mark_entries_complete") as mark,
+        ):
+            args = (Mock(), p, [e], SECRET, "key", "from@x.co", "https://v.invalid")
+            self.assertEqual(hb._deliver(*args, due, "recurring"), 0)
+            e["recurring_pending_year"] = 2026
+            self.assertEqual(hb._deliver(*args, NOW, "recurring"), 1)
+            self.assertEqual(send.call_args_list[0].kwargs, send.call_args_list[1].kwargs)
+            self.assertEqual(mark.call_args.args[-1], 2026)
+
+    def test_annual_is_independent_during_guardian_grace(self):
+        p, e = fixture("grace", "recurring")
+        p["status"] = "inactive"
+        with (
+            patch.object(hb, "claim_entry_for_sending", return_value=True),
+            patch.object(hb, "send_batch_emails") as send,
+            patch.object(hb, "mark_entries_complete") as mark,
+        ):
+            hb._process_profile(Mock(), p, [e], NOW, SECRET, "k", "f@x.co", "https://v.invalid", None)
+            send.assert_called_once()
+            self.assertEqual(mark.call_args.args[-2:], ("recurring", 2027))
+
+    def test_new_recipient_cannot_change_retry_identity(self):
+        p, first = fixture("group")
+        second = {**first, "id": "second"}
+        with (
+            patch.object(hb, "claim_entry_for_sending", return_value=True),
+            patch.object(hb, "release_entry_lock") as release,
+            patch.object(hb, "_prepare_email", return_value={"to": ["user@example.invalid"]}),
+            patch.object(hb, "send_batch_emails", side_effect=[TimeoutError(), None, None]) as send,
+            patch.object(hb, "mark_entries_complete") as mark,
+        ):
+            args = (SECRET, "key", "a@b.co", "https://v.invalid", NOW, "vault")
+            self.assertEqual(hb._deliver(Mock(), p, [first, second], *args), 1)
+            self.assertEqual(mark.call_args.args[2], ["second"])
+            self.assertEqual(hb._deliver(Mock(), p, [first], *args), 1)
+            keys = [c.kwargs["idempotency_key"] for c in send.call_args_list]
+            self.assertEqual(keys[0], keys[2])
+            self.assertNotEqual(keys[0], keys[1])
+            release.assert_called_once()
+
+    def test_commit_retries_even_when_verification_read_times_out(self):
+        db = Mock()
+        db.rpc.return_value.execute.side_effect = [TimeoutError(), SimpleNamespace(data=True)]
+        db.table.side_effect = TimeoutError()
+        with patch.object(hb.time, "sleep"):
+            hb.mark_entries_complete(db, "user", ["entry"], "claim", "vault", 2027)
+        self.assertEqual(db.rpc.call_count, 2)
+
+    def test_reconcile_never_resends_a_saved_receipt(self):
+        db = Mock()
+        query = db.table.return_value.select.return_value.eq.return_value.eq.return_value.order.return_value.limit.return_value
+        query.execute.return_value.data = [
+            dict(id="entry", user_id="owner", delivery_claim="token",
+                 entry_mode="recurring", recurring_pending_year=2026)
+        ]
+        query.gt.return_value.execute.return_value.data = []
+        with (
+            patch.object(hb, "mark_entries_complete") as mark,
+            patch.object(hb, "send_batch_emails") as send,
+        ):
+            hb.reconcile_accepted(db)
+            mark.assert_called_once_with(db, "owner", ["entry"], "token", "recurring", 2026)
+            send.assert_not_called()
+        updates = db.table.return_value.update.return_value
+        updates.eq.return_value.eq.return_value.lt.return_value.execute.return_value.data = []
+        hb.requeue_stale_sending_entries(db, NOW)
+        db.table.return_value.update.return_value.eq.return_value.eq.assert_called_with("delivery_accepted", False)
+
+    def test_concurrent_provider_request_retries_but_key_conflict_stops(self):
+        session = Mock()
+        session.post.side_effect = [
+            _DummyResponse(409, '{"name":"concurrent_idempotent_requests"}'),
+            _DummyResponse(409, '{"name":"invalid_idempotent_request"}'),
+        ]
+        with patch.object(hb, "_get_http_session", return_value=session), patch.object(hb.time, "sleep"):
+            result = hb._post_json_with_retries(
+                "https://api.resend.com/emails/batch", headers={}, payload=[], idempotency_key="same"
+            )
+        self.assertEqual(result.status_code, 409)
+        self.assertEqual(session.post.call_count, 2)
+
+    def test_exhausted_quota_preserves_due_year_without_sending(self):
+        db = Mock()
+        p, e = fixture("quota", "recurring")
+        with (
+            patch.object(hb, "_resend_quota_exhausted", True),
+            patch.object(hb, "claim_entry_for_sending") as claim,
+            patch.object(hb, "send_batch_emails") as send,
+        ):
+            args = (db, p, [e], SECRET, "k", "from@x.co", "https://v.invalid", NOW, "recurring")
+            self.assertEqual(hb._deliver(*args), 0)
+            e["recurring_pending_year"] = 2027
+            self.assertEqual(hb._deliver(*args), 0)
+            db.table.return_value.update.assert_called_once_with({"recurring_pending_year": 2027})
+            claim.assert_not_called()
+            send.assert_not_called()
+
+    def test_transport_outage_and_next_run_use_one_request_identity_per_delivery(self):
+        for kind in ("vault", "scheduled", "recurring"):
+            with self.subTest(kind=kind):
+                p, e = fixture("retry", "recurring" if kind == "recurring" else "standard")
+                if kind == "scheduled":
+                    p["app_mode"] = kind
+                    e["scheduled_at"] = NOW.isoformat()
+                session = Mock()
+                session.post.side_effect = [
+                    hb.requests.Timeout(), _DummyResponse(503), hb.requests.Timeout(),
+                    _DummyResponse(502), _DummyResponse(200, '{"data":[{"id":"accepted"}]}'),
+                ]
+                with (
+                    patch.object(hb, "_get_http_session", return_value=session),
+                    patch.object(hb, "_pace_resend"),
+                    patch.object(hb.time, "sleep"),
+                    patch.object(hb, "claim_entry_for_sending", return_value=True),
+                    patch.object(hb, "release_entry_lock") as release,
+                    patch.object(hb, "mark_entries_complete") as commit,
+                ):
+                    args = (Mock(), p, [e], SECRET, "k", "from@x.co", "https://v.invalid")
+                    self.assertEqual(hb._deliver(*args, NOW, kind), 0)
+                    self.assertEqual(session.post.call_count, 4)
+                    commit.assert_not_called()
+                    release.assert_called_once()
+                    self.assertEqual(hb._deliver(*args, NOW.replace(minute=15), kind), 1)
+                    commit.assert_called_once()
+                requests = [call.kwargs for call in session.post.call_args_list]
+                self.assertEqual(len(requests), 5)
+                self.assertEqual(len({r["headers"]["Idempotency-Key"] for r in requests}), 1)
+                self.assertTrue(all(r["json"] == requests[0]["json"] for r in requests))
 
     def test_5000_due_profiles(self):
         """Exercise the real paged scan, AES/HMAC, templating and worker pool with fake I/O."""

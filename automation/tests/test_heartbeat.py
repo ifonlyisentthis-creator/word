@@ -997,7 +997,7 @@ class HeartbeatTests(unittest.TestCase):
                              "p1|r1": "sig1", "p2|r2": "sig2", "p|": "sig",
                          }.get(msg, "nomatch")),
             patch.object(heartbeat, "build_unlock_email_payload", return_value={"mock": True}),
-            patch.object(heartbeat, "_post_json_with_retries", return_value=_DummyResponse(200, '{"data": [{"id": "r1"}, {"id": "r2"}]}')) as mock_post,
+            patch.object(heartbeat, "_post_json_with_retries", return_value=_DummyResponse(200, '{"data": [{"id": "accepted"}]}')) as mock_post,
             patch.object(heartbeat, "mark_entries_complete",
                          side_effect=lambda c,u,ids,t,k,y: deleted_ids.extend(ids) if k=="destroy" else None),
             patch.object(heartbeat, "send_executed_push", return_value=True),
@@ -1011,8 +1011,10 @@ class HeartbeatTests(unittest.TestCase):
         self.assertTrue(had_send)
         self.assertEqual(input_send_count, 2)
         self.assertEqual(deleted_ids, ["d1"])  # Only destroy entry deleted
-        mock_post.assert_called_once()  # Single batch call for both send entries
-        self.assertEqual(len(mock_post.call_args.kwargs["payload"]), 2)  # 2 payloads in batch
+        self.assertEqual(mock_post.call_count, 2)
+        self.assertEqual(len({c.kwargs["idempotency_key"] for c in mock_post.call_args_list}), 2)
+        for call in mock_post.call_args_list:
+            self.assertEqual(len(call.kwargs["payload"]), 1)
 
     def test_hmac_mismatch_preserves_entry_even_if_metadata_decrypts(self):
         now = datetime(2026, 2, 7, 10, 0, tzinfo=timezone.utc)
@@ -1246,7 +1248,7 @@ class HeartbeatTests(unittest.TestCase):
                          }.get(msg, "nomatch")),
             patch.object(heartbeat, "build_unlock_email_payload", side_effect=_track_build),
             patch.object(heartbeat, "_post_json_with_retries",
-                         return_value=_DummyResponse(200, json.dumps({"data": [{"id": str(i)} for i in range(4)]}))) as mock_post,
+                         side_effect=[_DummyResponse(200, json.dumps({"data": [{"id": str(i)}]})) for i in range(4)]) as mock_post,
             patch.object(heartbeat, "mark_entries_complete", return_value=True),
             patch.object(heartbeat, "send_executed_push", return_value=True),
         ):
@@ -1259,9 +1261,9 @@ class HeartbeatTests(unittest.TestCase):
         self.assertTrue(had_send)
         self.assertEqual(input_send_count, 4)
         self.assertEqual(built_payloads, ["a@x.com", "a@x.com", "b@y.com", "b@y.com"])
-        # Single batch call with all 4 payloads (no rate-limit issues)
-        mock_post.assert_called_once()
-        self.assertEqual(len(mock_post.call_args.kwargs["payload"]), 4)
+        self.assertEqual(mock_post.call_count, 4)
+        self.assertEqual(len({c.kwargs["idempotency_key"] for c in mock_post.call_args_list}), 4)
+        self.assertEqual([c.kwargs["payload"][0]["to"][0] for c in mock_post.call_args_list], emails)
 
     def test_batch_send_failure_releases_all_locks(self):
         """If the batch API call fails, all prepared entry locks are released."""

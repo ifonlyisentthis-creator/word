@@ -63,6 +63,7 @@ class HomeController extends ChangeNotifier {
 
   void updateProfileFromPreferences(Profile updated) {
     _profile = updated;
+    _setProtocolState(updated);
     notifyListeners();
   }
 
@@ -87,9 +88,10 @@ class HomeController extends ChangeNotifier {
   bool get graceExpired =>
       _isInGracePeriod &&
       _graceEndDate != null &&
-      DateTime.now().isAfter(_graceEndDate!);
+      !DateTime.now().isBefore(_graceEndDate!);
 
-  bool get hasVaultEntries => _overview.active > 0;
+  bool get deliveryInProgress => _overview.sending > 0;
+  bool get hasVaultEntries => _overview.active > 0 || deliveryInProgress;
   int get vaultEntryCount => _overview.active;
   int get totalSlotCount => _overview.occupied;
   DateTime? get nextScheduledAt => _overview.nextAt;
@@ -121,6 +123,7 @@ class HomeController extends ChangeNotifier {
     User user, {
     String subscriptionStatus = 'free',
   }) async {
+    if (_user?.id != user.id) _lastWriteAt = null;
     _user = user;
 
     // Try prefetch BEFORE showing loading indicator — if profile was
@@ -260,6 +263,7 @@ class HomeController extends ChangeNotifier {
           .timeout(_networkTimeout);
       if (_isDisposed) return;
       _profile = profile;
+      _setProtocolState(profile);
       _themeProvider.syncFromProfile(profile);
       // RC state is the source of truth for subscription tier.
       // Re-apply it so stale DB reads can never lock themes.
@@ -294,7 +298,8 @@ class HomeController extends ChangeNotifier {
   }
 
   Future<void> autoCheckIn() async {
-    if (_user == null) return;
+    if (_user == null || _isLoading || _isDisposed) return;
+    final before = _profile;
 
     final currentUser = Supabase.instance.client.auth.currentUser;
 
@@ -305,7 +310,7 @@ class HomeController extends ChangeNotifier {
           .fetchProfile(_user!.id)
           .timeout(_networkTimeout);
 
-      if (_isDisposed) return;
+      if (_isDisposed || _isLoading || _profile != before || _user?.id != profile.id) return;
 
       // Only notify if data actually changed — prevents UI flicker on resume
       final changed =
@@ -354,7 +359,8 @@ class HomeController extends ChangeNotifier {
   }
 
   Future<void> updateTimerDays(int timerDays) async {
-    if (_user == null || _isInGracePeriod) return;
+    if (_user == null || _isInGracePeriod || isScheduledMode ||
+        _isLoading || _isDisposed || deliveryInProgress) return;
 
     final currentUser = Supabase.instance.client.auth.currentUser;
 
@@ -363,9 +369,12 @@ class HomeController extends ChangeNotifier {
     _setLoading(true);
 
     try {
-      _profile = await _profileService.updateTimerDays(timerDays)
+      final updated = await _profileService.updateTimerDays(timerDays)
           .timeout(_networkTimeout);
-
+      if (_isDisposed || updated.id != _user?.id) return;
+      _profile = updated;
+      _setProtocolState(updated);
+      _lastWriteAt = updated.lastCheckIn;
       _errorMessage = null;
     } catch (_) {
       _errorMessage = 'Unable to update your timer.';
@@ -400,33 +409,14 @@ class HomeController extends ChangeNotifier {
     }
   }
 
-  // ── 12-hour write cooldown ──
-  // The Soul Fire animation always plays. The actual Supabase UPDATE is
-  // silently skipped when less than _checkInCooldown has elapsed since the
-  // last server-confirmed check-in. This prevents thousands of unnecessary
-  // DB writes from users spamming the orb.
-  //
-  // UI contract:
-  //   CheckInResult.success  → "Signal Verified" snackbar, timer UI resets
-  //   CheckInResult.cooldown → "Vault Secure"   snackbar, timer UI unchanged
-  //   CheckInResult.error    → error snackbar
-  //
-  // Timer progress bar and text are driven by _profile.lastCheckIn. Since we
-  // do NOT update _profile on cooldown, the timer UI stays truthful.
-  //
-  // The cooldown source of truth is _profile.lastCheckIn (loaded from the
-  // server on login and refreshed after every successful write). An in-memory
-  // _lastWriteAt acts as a second layer so even stale profile data can't
-  // cause duplicate writes within a single session.
-  //
-  // The 12-hour restriction applies ONLY to Soul Fire manual presses.
-  // Timer adjustments (updateTimerDays), subscription snapping, and account
-  // deletion all bypass this cooldown entirely.
-  static const _checkInCooldown = Duration(hours: 12);
+  // The 12-hour cooldown only applies to manual Soul Fire check-ins.
   DateTime? _lastWriteAt;
 
   Future<CheckInResult> manualCheckIn() async {
-    if (_user == null || _isInGracePeriod) return CheckInResult.error;
+    if (_user == null || _isInGracePeriod || _isLoading || _isDisposed ||
+        deliveryInProgress || _profile?.status != 'active') {
+      return CheckInResult.error;
+    }
 
     // No check-in needed in Time Capsule mode
     if (isScheduledMode) return CheckInResult.cooldown;
@@ -446,64 +436,31 @@ class HomeController extends ChangeNotifier {
       return CheckInResult.cooldown;
     }
 
-    // ── Cooldown gate ──
-    final now = DateTime.now();
-    final serverLastCheckIn = _profile?.lastCheckIn;
-
-    // Layer 1: server-sourced timestamp
-    final serverCooldownOk = serverLastCheckIn == null ||
-        now.difference(serverLastCheckIn.toLocal()) >= _checkInCooldown;
-
-    // Layer 2: in-memory session guard
-    final sessionCooldownOk = _lastWriteAt == null ||
-        now.difference(_lastWriteAt!) >= _checkInCooldown;
-
-    // First press in a session always goes through. This prevents false
-    // cooldown on fresh accounts whose last_check_in was auto-set by the
-    // DB default at profile creation (within the 12h window).  After the
-    // first write _lastWriteAt is set, so subsequent presses respect both
-    // cooldown layers normally.
-    final firstPressInSession = _lastWriteAt == null;
-    final needsWrite = firstPressInSession ||
-        (serverCooldownOk && sessionCooldownOk);
-
-    if (!needsWrite) {
-      // Cooldown active — skip DB write. Timer UI stays as-is because
-      // _profile is not touched. Return cooldown so caller can show
-      // "Vault Secure" instead of "Signal Verified".
+    final previousCheckIn = _profile?.lastCheckIn;
+    if (!shouldRequestCheckIn(
+      now: DateTime.now(),
+      serverLastCheckIn: previousCheckIn,
+      sessionLastWriteAt: _lastWriteAt,
+    )) {
       return CheckInResult.cooldown;
     }
 
     _setLoading(true);
-
     try {
-      final previousCheckIn = _profile?.lastCheckIn;
-
-      _profile = await _profileService.updateCheckIn(_user!.id)
+      final updated = await _profileService.updateCheckIn(currentUser.id)
           .timeout(_networkTimeout);
-
-      // Detect server-side cooldown no-op: if the returned lastCheckIn is
-      // identical to what we had before, the server's 12-hour guard blocked
-      // the write. Treat this as a cooldown so the UI stays truthful.
-      if (previousCheckIn != null &&
-          _profile!.lastCheckIn.isAtSameMomentAs(previousCheckIn)) {
-        _lastWriteAt = DateTime.now(); // prevent further attempts this session
-        return CheckInResult.cooldown;
-      }
-
-      _lastWriteAt = DateTime.now();
-
+      if (_isDisposed || updated.id != _user?.id) return CheckInResult.error;
+      _profile = updated;
+      _setProtocolState(updated);
       _errorMessage = null;
-
-      _protocolExecutedAt = null;
-
-      _isInGracePeriod = false;
-
-      _graceEndDate = null;
-
-      notifyListeners();
-
-      return CheckInResult.success;
+      _lastWriteAt = updated.lastCheckIn;
+      if (_isInGracePeriod || updated.isScheduledMode || updated.status != 'active') {
+        return CheckInResult.error;
+      }
+      return previousCheckIn != null &&
+              updated.lastCheckIn.isAtSameMomentAs(previousCheckIn)
+          ? CheckInResult.cooldown
+          : CheckInResult.success;
     } catch (e) {
       debugPrint('manualCheckIn error: $e');
 
@@ -527,6 +484,7 @@ class HomeController extends ChangeNotifier {
       if (_isDisposed || user.id != _user?.id || updated.id != user.id) return null;
       if (updated.appMode != mode) return 'Mode did not change. Please try again.';
       _profile = updated;
+      _lastWriteAt = null;
       _setProtocolState(updated);
       _themeProvider.syncFromProfile(updated);
       _errorMessage = null;

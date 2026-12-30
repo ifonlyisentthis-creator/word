@@ -206,7 +206,7 @@ class _VaultSectionView extends StatelessWidget {
         .toList();
 
     final activeEntries = entries
-        .where((entry) => entry.status == VaultStatus.active)
+        .where((entry) => entry.status != VaultStatus.sent)
         .toList();
 
     final sentEntries = entries
@@ -257,7 +257,7 @@ class _VaultSectionView extends StatelessWidget {
                           }
                         : null),
 
-              onDelete: readOnly
+              onDelete: readOnly || entry.status == VaultStatus.sending
                   ? null
                   : (() async {
                       final confirmed = await _confirmDelete(context);
@@ -911,6 +911,8 @@ class _VaultEntryTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
+    final sentAt = entry.sentAt?.toLocal();
+    final graceUntil = entry.graceUntil?.toLocal();
     final statusColor = entry.status == VaultStatus.sent
         ? theme.colorScheme.secondary
         : theme.colorScheme.primary;
@@ -1014,7 +1016,7 @@ class _VaultEntryTile extends StatelessWidget {
                       ),
                     ],
                   ),
-                ] else if (entry.scheduledAt != null) ...[
+                ] else if (entry.status == VaultStatus.sent && sentAt != null) ...[
                   const SizedBox(height: 6),
                   Row(
                     children: [
@@ -1022,7 +1024,7 @@ class _VaultEntryTile extends StatelessWidget {
                       const SizedBox(width: 4),
                       Flexible(
                         child: Text(
-                          'Delivered ${entry.scheduledAt!.day} ${_monthAbbr(entry.scheduledAt!.month)} ${entry.scheduledAt!.year.toString().substring(2)}',
+                          'Delivered ${_shortDate(sentAt)}',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: Colors.white60,
                             fontSize: 11,
@@ -1034,7 +1036,7 @@ class _VaultEntryTile extends StatelessWidget {
                   ),
                 ],
 
-                if (entry.graceUntil != null && entry.status == VaultStatus.sent) ...[
+                if (graceUntil != null && entry.status == VaultStatus.sent) ...[
                   const SizedBox(height: 4),
                   Row(
                     children: [
@@ -1042,7 +1044,9 @@ class _VaultEntryTile extends StatelessWidget {
                       const SizedBox(width: 4),
                       Flexible(
                         child: Text(
-                          'Grace ${entry.graceUntil!.day} ${_monthAbbr(entry.graceUntil!.month)} ${entry.graceUntil!.year.toString().substring(2)}',
+                          graceUntil.isAfter(DateTime.now())
+                              ? 'Grace ends ${_shortDate(graceUntil)}'
+                              : 'Grace ended',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: Colors.white54,
                             fontSize: 11,
@@ -1122,11 +1126,12 @@ class _VaultEntryTile extends StatelessWidget {
 /// Persists and restores vault entry drafts so users don't lose work
 /// when navigating away from the entry sheet.
 class _VaultDraftStorage {
-  _VaultDraftStorage._();
+  _VaultDraftStorage(String userId, bool scheduled)
+      : _key = vaultDraftKey(userId, scheduled: scheduled);
+  final String _key;
   static const _storage = FlutterSecureStorage();
-  static const _key = 'vault_entry_draft';
 
-  static Future<Map<String, dynamic>?> load() async {
+  Future<Map<String, dynamic>?> load() async {
     try {
       final raw = await _storage.read(key: _key);
       if (raw == null || raw.isEmpty) return null;
@@ -1136,7 +1141,7 @@ class _VaultDraftStorage {
     }
   }
 
-  static Future<void> save({
+  Future<void> save({
     required String title,
     required String recipient,
     required String body,
@@ -1166,7 +1171,7 @@ class _VaultDraftStorage {
     } catch (_) {}
   }
 
-  static Future<void> clear() async {
+  Future<void> clear() async {
     try {
       await _storage.delete(key: _key);
     } catch (_) {}
@@ -1269,8 +1274,10 @@ class _VaultEntrySheetState extends State<VaultEntrySheet> {
       _actionType = VaultActionType.send;
     }
 
-    // Restore draft only for new entries (not editing existing ones)
-    if (widget.entry == null) {
+    // Capture the session before any asynchronous work, including disposal.
+    _draftOwner = Supabase.instance.client.auth.currentUser?.id;
+    if (widget.entry == null && _draftOwner != null) {
+      _draftStorage = _VaultDraftStorage(_draftOwner, widget.isScheduledMode);
       _restoreDraft();
     }
 
@@ -1279,21 +1286,22 @@ class _VaultEntrySheetState extends State<VaultEntrySheet> {
     }
   }
 
+  late final String? _draftOwner;
+  _VaultDraftStorage? _draftStorage;
+
   Future<void> _restoreDraft() async {
-    final draft = await _VaultDraftStorage.load();
-    if (draft == null || !mounted) return;
-    // Only restore if the controllers are still at their default (empty) values
-    if (_titleController.text.isEmpty) {
-      _titleController.text = (draft['title'] as String?) ?? '';
-    }
-    if (_recipientController.text.isEmpty) {
-      _recipientController.text = (draft['recipient'] as String?) ?? '';
-    }
-    if (_bodyController.text.isEmpty) {
-      _bodyController.text = (draft['body'] as String?) ?? '';
-    }
+    final draft = await _draftStorage?.load();
+    if (draft == null || !mounted || _isSaving ||
+        Supabase.instance.client.auth.currentUser?.id != _draftOwner ||
+        _titleController.text.isNotEmpty || _recipientController.text.isNotEmpty ||
+        _bodyController.text.isNotEmpty || _scheduledAt != null ||
+        _actionType != VaultActionType.send || _dataType != VaultDataType.text ||
+        _isZeroKnowledge) return;
+    _titleController.text = (draft['title'] as String?) ?? '';
+    _recipientController.text = (draft['recipient'] as String?) ?? '';
+    _bodyController.text = (draft['body'] as String?) ?? '';
     final savedAction = draft['actionType'] as String?;
-    if (savedAction == 'destroy' && widget.isPro) {
+    if (!widget.isScheduledMode && savedAction == 'destroy' && widget.isPro) {
       setState(() => _actionType = VaultActionType.destroy);
     }
     final savedDataType = draft['dataType'] as String?;
@@ -1306,17 +1314,18 @@ class _VaultEntrySheetState extends State<VaultEntrySheet> {
       setState(() => _isZeroKnowledge = true);
     }
     final savedScheduledAt = draft['scheduledAt'] as String?;
-    if (savedScheduledAt != null) {
-      try {
-        setState(() => _scheduledAt = DateTime.parse(savedScheduledAt));
-      } catch (_) {}
+    if (widget.isScheduledMode && savedScheduledAt != null) {
+      final saved = DateTime.tryParse(savedScheduledAt)?.toUtc();
+      if (saved != null && saved.isAfter(DateTime.now())) {
+        setState(() => _scheduledAt = saved);
+      }
     }
   }
 
   void _saveDraftOnClose() {
     // Don't save draft if saving succeeded or editing an existing entry
     if (_savedSuccessfully || widget.entry != null) return;
-    unawaited(_VaultDraftStorage.save(
+    unawaited(_draftStorage?.save(
       title: _titleController.text,
       recipient: _recipientController.text,
       body: _bodyController.text,
@@ -1456,8 +1465,9 @@ class _VaultEntrySheetState extends State<VaultEntrySheet> {
                       onTap: () async {
                         final now = DateTime.now();
                         final maxDays = widget.isLifetime ? 3650 : (widget.isPro ? 365 : 30);
-                        final firstDay = now.add(const Duration(days: 1));
-                        final lastDay = now.add(Duration(days: maxDays));
+                        final firstDay = DateTime(now.year, now.month, now.day + 1);
+                        final limit = now.toUtc().add(Duration(days: maxDays));
+                        final lastDay = DateTime(limit.year, limit.month, limit.day);
                         final defaultDate = firstDay;
                         final initial = _scheduledAt != null && !_scheduledAt!.isBefore(firstDay) && !_scheduledAt!.isAfter(lastDay)
                             ? _scheduledAt!
@@ -1476,9 +1486,8 @@ class _VaultEntrySheetState extends State<VaultEntrySheet> {
                             );
                           },
                         );
-                        if (picked != null) {
-                          setState(() => _scheduledAt = DateTime.utc(
-                            picked.year, picked.month, picked.day, 12, 0, 0));
+                        if (picked != null && mounted) {
+                          setState(() => _scheduledAt = capsuleDeliveryDate(picked, now, maxDays));
                         }
                       },
                       borderRadius: BorderRadius.circular(12),
@@ -2107,10 +2116,15 @@ class _VaultEntrySheetState extends State<VaultEntrySheet> {
   }
 
   Future<void> _handleSave(BuildContext context) async {
-    // Validate scheduled mode date
-    if (widget.isScheduledMode && _scheduledAt == null) {
+    if (_isSaving) return;
+    if (_draftOwner == null || Supabase.instance.client.auth.currentUser?.id != _draftOwner) {
+      setState(() => _saveError = 'Your session changed. Reopen the vault.');
+      return;
+    }
+    if (widget.isScheduledMode &&
+        (_scheduledAt == null || !_scheduledAt!.isAfter(DateTime.now()))) {
       setState(() {
-        _saveError = 'Select a delivery date.';
+        _saveError = 'Select a future delivery date.';
       });
       return;
     }
@@ -2157,7 +2171,7 @@ class _VaultEntrySheetState extends State<VaultEntrySheet> {
 
     if (success) {
       _savedSuccessfully = true;
-      unawaited(_VaultDraftStorage.clear());
+      unawaited(_draftStorage?.clear());
 
       setState(() {
         _isSaving = false;
@@ -2912,15 +2926,13 @@ String _monthAbbr(int m) => const [
   'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
 ][m];
 
+String _shortDate(DateTime date) =>
+    '${date.day} ${_monthAbbr(date.month)} ${date.year}';
+
 String _deliveryCountdown(DateTime scheduledAt) {
   final now = DateTime.now();
-  final diff = scheduledAt.difference(now);
-  if (diff.isNegative) return 'Delivering soon';
-  if (diff.inDays > 1) return 'Delivers in ${diff.inDays} days';
-  if (diff.inDays == 1) return 'Delivers tomorrow';
-  if (diff.inHours > 1) return 'Delivers in ${diff.inHours}h';
-  if (diff.inMinutes > 1) return 'Delivers in ${diff.inMinutes}m';
-  return 'Delivering soon';
+  if (!scheduledAt.isAfter(now)) return 'Delivery pending';
+  return 'Delivers in ${deliveryCountdown(scheduledAt, now)}';
 }
 
 class _VaultChip extends StatelessWidget {

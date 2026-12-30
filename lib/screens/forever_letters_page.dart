@@ -31,6 +31,8 @@ class ForeverLettersPage extends StatefulWidget {
 class _ForeverLettersPageState extends State<ForeverLettersPage> {
   late final VaultController _controller;
   bool _loading = true;
+  Timer? _clock;
+  DateTime? _lastPendingRefresh;
 
   @override
   void initState() {
@@ -47,6 +49,25 @@ class _ForeverLettersPageState extends State<ForeverLettersPage> {
       userId: widget.userId,
     );
     _load();
+    _clock = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (!mounted || _loading || ModalRoute.of(context)?.isCurrent != true ||
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        return;
+      }
+      final now = DateTime.now().toUtc();
+      final pending = _recurringEntries.any((entry) {
+        final first = entry.scheduledAt;
+        return first != null && !nextAnnualDelivery(
+          first, entry.lastSentYear, now, pendingYear: entry.recurringPendingYear,
+        ).isAfter(now);
+      });
+      if (pending && (_lastPendingRefresh == null ||
+          now.difference(_lastPendingRefresh!) >= const Duration(minutes: 5))) {
+        _lastPendingRefresh = now;
+        unawaited(_load());
+      }
+      setState(() {});
+    });
   }
 
   Future<void> _load() async {
@@ -56,6 +77,7 @@ class _ForeverLettersPageState extends State<ForeverLettersPage> {
 
   @override
   void dispose() {
+    _clock?.cancel();
     _controller.dispose();
     super.dispose();
   }
@@ -307,65 +329,42 @@ class _ForeverLetterCard extends StatelessWidget {
   final bool isLifetime;
   final VoidCallback onChanged;
 
-  DateTime? _nextDelivery() {
-    final s = entry.scheduledAt;
-    if (s == null) return null;
-    final now = DateTime.now().toUtc();
-    if (s.isAfter(now)) return s;
-    final thisYear = annualDelivery(s, now.year);
-    if (thisYear.isAfter(now)) return thisYear;
-    return annualDelivery(s, now.year + 1);
-  }
-
   @override
   Widget build(BuildContext context) {
-    final date = entry.scheduledAt;
-    final monthDay = date != null ? DateFormat('MMMM d').format(date) : '\u2014';
+    final date = entry.scheduledAt?.toUtc();
+    final monthDay = date != null ? DateFormat('MMMM d').format(date) : '—';
     final lastSent = entry.lastSentYear;
     final isAudio = entry.dataType == VaultDataType.audio;
     final now = DateTime.now().toUtc();
-    final next = _nextDelivery();
     final accent = theme.colorScheme.primary;
-
-    // Progress: bar DECREASES as time passes (remaining fraction)
-    String statusText;
-    String progressLabel;
-    double progress = 1.0; // starts full, decreases
-    Color progressColor = accent.withValues(alpha: 0.6);
-
-    if (lastSent != null && lastSent >= now.year && date != null) {
-      final sentDate = annualDelivery(date, now.year);
-      final nextDate = annualDelivery(date, now.year + 1);
-      final totalDays = nextDate.difference(sentDate).inDays;
-      final daysLeft = nextDate.difference(now).inDays;
-      progress =
-          totalDays > 0 ? (daysLeft / totalDays).clamp(0.0, 1.0) : 0.0;
-      statusText = 'Sent for $lastSent';
-      progressLabel =
-          '$daysLeft day${daysLeft == 1 ? '' : 's'} until next delivery';
-      progressColor = Colors.green.withValues(alpha: 0.5);
-    } else if (next != null) {
-      final daysUntil = next.difference(now).inDays;
-      final created = entry.createdAt.toUtc();
-      final totalDays = next.difference(created).inDays;
-      progress = totalDays > 0
-          ? (daysUntil / totalDays).clamp(0.0, 1.0)
-          : 0.0;
-
-      if (daysUntil <= 0) {
-        statusText = 'Delivering soon';
-        progressLabel = 'Delivery imminent';
-        progress = 0.0;
-      } else if (daysUntil == 1) {
-        statusText = 'Tomorrow';
-        progressLabel = 'First delivery tomorrow';
+    var statusText = 'Pending';
+    var progressLabel = 'Waiting for a delivery date';
+    var progress = 0.0;
+    var progressColor = accent.withValues(alpha: 0.6);
+    if (date != null) {
+      final next = nextAnnualDelivery(
+        date, lastSent, now, pendingYear: entry.recurringPendingYear,
+      );
+      final sending = entry.status == VaultStatus.sending;
+      if (sending || !next.isAfter(now)) {
+        statusText = sending ? 'Sending' : 'Pending';
+        progressLabel = 'Awaiting delivery confirmation';
       } else {
-        statusText = '$daysUntil days';
-        progressLabel = 'until ${DateFormat('MMM d').format(next.toLocal())}';
+        final start = lastSent == null
+            ? entry.createdAt.toUtc()
+            : annualDelivery(date, lastSent);
+        final span = next.difference(start).inMicroseconds;
+        if (span > 0) {
+          progress = (next.difference(now).inMicroseconds / span).clamp(0.0, 1.0);
+        }
+        final remaining = deliveryCountdown(next, now);
+        final sentThisYear = lastSent != null && lastSent >= now.year;
+        statusText = sentThisYear ? 'Sent for $lastSent' : remaining;
+        progressLabel = sentThisYear
+            ? '$remaining until next delivery'
+            : 'Next delivery on ${DateFormat('MMM d, yyyy').format(next)}';
+        if (sentThisYear) progressColor = Colors.green.withValues(alpha: 0.5);
       }
-    } else {
-      statusText = 'Pending';
-      progressLabel = '';
     }
 
     return GestureDetector(
@@ -403,9 +402,9 @@ class _ForeverLetterCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 10),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.baseline,
-              textBaseline: TextBaseline.alphabetic,
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
               children: [
                 Text(
                   statusText,
@@ -414,7 +413,6 @@ class _ForeverLetterCard extends StatelessWidget {
                     letterSpacing: -0.3,
                   ),
                 ),
-                const SizedBox(width: 8),
                 Text(
                   'every $monthDay',
                   style: theme.textTheme.bodySmall
@@ -683,7 +681,7 @@ class _EntryDetailsSheetState extends State<_EntryDetailsSheet> {
                 children: [
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: _loading ? null : _edit,
+                      onPressed: _loading || _deleting || !widget.entry.isEditable ? null : _edit,
                       icon: const Icon(Icons.edit_outlined, size: 16),
                       label: const Text('Edit'),
                       style: OutlinedButton.styleFrom(
@@ -694,7 +692,7 @@ class _EntryDetailsSheetState extends State<_EntryDetailsSheet> {
                   const SizedBox(width: 12),
                   Expanded(
                     child: OutlinedButton.icon(
-                      onPressed: _deleting ? null : _delete,
+                      onPressed: _deleting || !widget.entry.isEditable ? null : _delete,
                       icon: Icon(Icons.delete_outline,
                           size: 16,
                           color: _deleting
@@ -1650,7 +1648,8 @@ class _CreateForeverLetterSheetState
     // This ensures the first delivery is always in the future — a Feb 20
     // birthday picked on March 31 shows as Feb 20 next year, not this year.
     final firstDay = DateTime(now.year, now.month, now.day);
-    final lastDay = DateTime(now.year + 1, now.month, now.day);
+    final anniversary = annualDelivery(DateTime.utc(now.year, now.month, now.day), now.year + 1);
+    final lastDay = DateTime(anniversary.year, anniversary.month, anniversary.day);
     final initial = _selectedDate != null
         ? DateTime(_selectedDate!.year, _selectedDate!.month, _selectedDate!.day)
         : firstDay;
@@ -1671,7 +1670,7 @@ class _CreateForeverLetterSheetState
         child: child!,
       ),
     );
-    if (picked != null) {
+    if (picked != null && mounted) {
       setState(() {
         _selectedDate =
             DateTime.utc(picked.year, picked.month, picked.day, 12, 0, 0);

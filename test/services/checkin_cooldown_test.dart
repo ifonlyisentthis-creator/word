@@ -1,50 +1,16 @@
+import 'package:afterword/models/profile.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-/// Unit tests for the 12-hour check-in cooldown logic.
-///
-/// The cooldown is implemented in HomeController.manualCheckIn(). Because
-/// HomeController depends on Supabase, ProfileService, etc., we test the
-/// *pure decision logic* here in isolation.
-///
-/// The gate logic is:
-///   firstPressInSession = lastWriteAt == null
-///   needsWrite = firstPressInSession || (serverCooldownOk && sessionCooldownOk)
-///
-///   serverCooldownOk = lastCheckIn == null
-///       || now - lastCheckIn >= 12 hours
-///
-///   sessionCooldownOk = lastWriteAt == null
-///       || now - lastWriteAt >= 12 hours
-///
-/// Result contract:
-///   needsWrite == true  → CheckInResult.success  → "Signal Verified"
-///   needsWrite == false → CheckInResult.cooldown  → "Vault Secure"
-///
-/// Timer UI contract:
-///   success  → _profile updated from server → timer bar + text reset to 100%
-///   cooldown → _profile NOT touched         → timer bar + text unchanged
-
-const _cooldown = Duration(hours: 12);
-
-/// Mirrors the decision gate from HomeController.manualCheckIn().
-/// Returns 'success' for real write, 'cooldown' for suppressed.
+// Success here means a request is allowed. The database may return a no-op.
 String checkInGate({
   required DateTime now,
   DateTime? serverLastCheckIn,
   DateTime? sessionLastWriteAt,
-}) {
-  final serverCooldownOk = serverLastCheckIn == null ||
-      now.difference(serverLastCheckIn) >= _cooldown;
-
-  final sessionCooldownOk = sessionLastWriteAt == null ||
-      now.difference(sessionLastWriteAt) >= _cooldown;
-
-  final firstPressInSession = sessionLastWriteAt == null;
-  final needsWrite = firstPressInSession ||
-      (serverCooldownOk && sessionCooldownOk);
-
-  return needsWrite ? 'success' : 'cooldown';
-}
+}) => shouldRequestCheckIn(
+  now: now,
+  serverLastCheckIn: serverLastCheckIn,
+  sessionLastWriteAt: sessionLastWriteAt,
+) ? 'success' : 'cooldown';
 
 void main() {
   group('Check-in cooldown gate', () {
@@ -96,6 +62,17 @@ void main() {
         checkInGate(now: now, serverLastCheckIn: thirteenHoursAgo, sessionLastWriteAt: thirteenHoursAgo),
         'success',
       );
+    });
+
+    test('an ignored press after 11h59m does not add another 12 hours', () {
+      final stored = now.subtract(const Duration(hours: 11, minutes: 59));
+      expect(shouldRequestCheckIn(now: now, serverLastCheckIn: stored), isTrue);
+      // The server returns the old timestamp on a cooldown response.
+      expect(shouldRequestCheckIn(
+        now: now.add(const Duration(minutes: 1)),
+        serverLastCheckIn: stored,
+        sessionLastWriteAt: stored,
+      ), isTrue);
     });
 
     test('exactly at 12-hour boundary → success', () {
