@@ -69,7 +69,7 @@ dependencies:
 
   # Use with the CupertinoIcons class for iOS style icons.
 
-  cupertino_icons: ^1.0.9
+  cupertino_icons: ^2.0.0
 
   supabase_flutter: ^2.17.2
 
