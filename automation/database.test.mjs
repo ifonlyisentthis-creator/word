@@ -76,9 +76,15 @@ test("delivery migration, grants, check-in races, expiry, downgrades and cleanup
   const migration = read("sql_84_delivery_safety.sql");
   await sql(migration);
   await sql(migration);
-  const login = () => sql(`set role authenticated; set test.uid='${user}';`);
-  const service = () => sql("reset role; set test.uid=''; set role service_role;");
+  await sql(read("v41_reset_timer_on_first_entry.sql"));
+  const independentLetters = read("sql_85_independent_forever_letters.sql");
+  await sql(independentLetters);
+  await sql(independentLetters);
+  const login = () => sql(`set role authenticated; set test.uid='${user}'; set request.jwt.claim.role='authenticated';`);
+  const service = () => sql("reset role; set test.uid=''; set role service_role; set request.jwt.claim.role='service_role';");
   await login();
+  assert.equal(await value("has_function_privilege('anon','update_app_mode(text)','execute')"),false);
+  await assert.rejects(value("update_app_mode('recurring')"),/Invalid mode/);
   assert.equal(await value("has_function_privilege('anon','edge_set_subscription_status(uuid,text)','execute')"),false);
   assert.equal(await value("has_function_privilege('authenticated','heartbeat_cleanup_bots()','execute')"),false);
   await assert.rejects(value("cleanup_sent_entries()"));
@@ -117,12 +123,18 @@ test("delivery migration, grants, check-in races, expiry, downgrades and cleanup
   assert.equal(await claim("vault"),false);
   await sql("update profiles set last_check_in=now()-interval '31 days'");
   assert.equal(await claim("vault"),true);
+  await login();
+  await assert.rejects(value("update_app_mode('scheduled')"),/Cannot switch mode/);
+  await service();
   assert.equal(await claim("vault",loser),false);
   assert.equal(await view(),null);
   await assert.rejects(finish("vault",loser));
   assert.equal(await finish("vault"),true);
   assert.equal((await view()).id,item);
   assert.equal((await db.query("select status from profiles")).rows[0].status,"inactive");
+  await login();
+  await assert.rejects(value("update_app_mode('scheduled')"),/Cannot switch mode/);
+  await service();
   await sql("update vault_entries set sent_at=now()-interval '31 days'; update profiles set protocol_executed_at=now()-interval '31 days'");
   assert.equal(await view(),null);
   await sql("reset role; select cleanup_sent_entries()");
@@ -140,12 +152,51 @@ test("delivery migration, grants, check-in races, expiry, downgrades and cleanup
   assert.equal(await claim("scheduled"),true);
   assert.equal(await finish("scheduled"),true);
   assert.equal(await value("(select grace_until-sent_at=interval '720 hours' from vault_entries)"),true);
-  await sql(`delete from vault_entries;
-    insert into vault_entries(id,user_id,entry_mode,scheduled_at)
-    values ('${item}','${user}','recurring',date_trunc('year',now())-interval '1 year');`);
+  await login();
+  await assert.rejects(value("update_app_mode('vault')"),/Cannot switch mode/);
+  await service();
+  await sql("delete from vault_entries; update profiles set last_check_in=now()-interval '35 days'");
+  await login();
+  const lastCheckIn = "(select last_check_in::text from profiles limit 1)";
+  const oldCheckIn = await value(lastCheckIn);
+  await assert.rejects(sql(`insert into vault_entries(id,user_id,scheduled_at)
+    values ('${loser}','${user}',now()-interval '1 year')`),/scheduled_at/);
+  await sql(`insert into vault_entries(id,user_id,entry_mode,scheduled_at)
+    values ('${item}','${user}','recurring',date_trunc('year',now())-interval '1 year')`);
+  assert.equal(await value(lastCheckIn),oldCheckIn);
+  const letter = "(select to_jsonb(v) from vault_entries v where entry_mode='recurring')";
+  const beforeSwitch = await value(letter);
+  assert.equal(await value("(update_app_mode('vault')).app_mode"),"vault");
+  assert.equal(await value("(update_app_mode('scheduled')).app_mode"),"scheduled");
+  assert.deepEqual(await value(letter),beforeSwitch);
+  await sql(`insert into vault_entries(id,user_id,scheduled_at) values ('${loser}','${user}',now()+interval '1 day')`);
+  await assert.rejects(value("update_app_mode('vault')"),/Cannot switch mode/);
+  await service();
+  await sql("delete from vault_entries where entry_mode='standard'");
+  await login();
+  await value("update_app_mode('vault')");
+  await service();
+  await sql("update profiles set last_check_in=now()-interval '35 days',warning_sent_at=now()");
+  await login();
+  const staleTimer = await value(lastCheckIn);
+  await value("update_app_mode('vault')");
+  assert.equal(await value(lastCheckIn),staleTimer);
+  await sql(`insert into vault_entries(id,user_id) values ('${loser}','${user}')`);
+  assert.notEqual(await value(lastCheckIn),staleTimer);
+  assert.equal(await value("(select warning_sent_at is null from profiles limit 1)"),true);
+  await assert.rejects(value("update_app_mode('scheduled')"),/Cannot switch mode/);
+  await service();
+  await sql("delete from vault_entries where entry_mode='standard'");
   assert.equal(await view(),null);
   assert.equal(await claim("recurring"),true);
+  await login();
+  assert.equal(await value("(update_app_mode('scheduled')).app_mode"),"scheduled");
+  await service();
   assert.equal(await finish("recurring"),true);
+  await login();
+  assert.equal(await value("(update_app_mode('vault')).app_mode"),"vault");
+  assert.equal((await value(letter)).grace_until,null);
+  await service();
   assert.equal((await view()).entry_mode,"recurring");
   assert.equal(await claim("recurring"),false);
   const version = "(select updated_at from profiles limit 1)";
@@ -164,6 +215,7 @@ test("delivery migration, grants, check-in races, expiry, downgrades and cleanup
   await sql(`update profiles set app_mode='vault',subscription_status='pro',last_check_in=now()-interval '31 days';
     insert into vault_entries(id,user_id,action_type,data_type,audio_file_path)
     values ('${item}','${user}','destroy','audio','${user}/${item}.enc');`);
+  await sql("update profiles set last_check_in=now()-interval '31 days'");
   assert.equal(await claim("vault"),true);
   assert.equal(await finish("destroy"),true);
   assert.equal(await value("(select count(*)::int from audio_cleanup)"),1);
@@ -172,6 +224,7 @@ test("delivery migration, grants, check-in races, expiry, downgrades and cleanup
   await sql(`reset role; insert into storage.objects values ('vault-audio','${user}/${item}.enc');`);
   await login();
   await value("delete_my_account()");
+  await assert.rejects(value("update_app_mode('scheduled')"),/Mode switch unavailable/);
   assert.equal(await value("(select deletion_requested_at is not null from profiles limit 1)"),true);
   await assert.rejects(sql(`insert into vault_entries(id,user_id) values ('${item}','${user}')`));
   await service();
@@ -199,7 +252,8 @@ test("delivery migration, grants, check-in races, expiry, downgrades and cleanup
       select md5('owner-'||n)::uuid,now()-interval '35 days' from generate_series(1,5000) n;
     set role service_role;
     insert into vault_entries(id,user_id) select md5('entry-'||n)::uuid,md5('owner-'||n)::uuid
-      from generate_series(1,5000) n;`);
+      from generate_series(1,5000) n;
+    update profiles set last_check_in=now()-interval '35 days' where status='active';`);
   assert.equal(await value(`(select count(*)::int from vault_entries where status='active')`),5000);
   assert.equal(await value(`(select count(*)::int from (select heartbeat_claim(user_id,id,updated_at,'${token}','vault',2026) as ok from vault_entries) q where ok)`),5000);
   assert.equal(await value(`(select count(*)::int from (select heartbeat_complete(user_id,array[id],'${token}','vault',2026) as ok from vault_entries) q where ok)`),5000);

@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../models/app_theme.dart';
+import 'ethereal_orb.dart';
 
 class SoulFireButton extends StatefulWidget {
   const SoulFireButton({
@@ -23,7 +24,7 @@ class SoulFireButton extends StatefulWidget {
 }
 
 class _SoulFireButtonState extends State<SoulFireButton>
-    with TickerProviderStateMixin {
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   static const _holdDuration = Duration(milliseconds: 1800);
   static const _size = 180.0;
 
@@ -34,6 +35,10 @@ class _SoulFireButtonState extends State<SoulFireButton>
 
   bool _completed = false;
   Offset? _pointerStart;
+  int? _pointer;
+  bool _current = true;
+  bool _reduceMotion = false;
+  bool _foreground = true;
   Timer? _holdDelayTimer;
 
   // ── Multi-layer safety against false confirmation ──
@@ -48,6 +53,7 @@ class _SoulFireButtonState extends State<SoulFireButton>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _breathController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 3200),
@@ -56,6 +62,7 @@ class _SoulFireButtonState extends State<SoulFireButton>
     _holdController = AnimationController(
       vsync: this,
       duration: _holdDuration,
+      animationBehavior: AnimationBehavior.preserve,
     );
 
     _orbitController = AnimationController(
@@ -70,7 +77,7 @@ class _SoulFireButtonState extends State<SoulFireButton>
 
     _holdController.addStatusListener((status) {
       // ═══ MULTI-LAYER SAFETY GATE ═══
-      // All 5 conditions must be true simultaneously:
+      // Only complete a deliberate, uninterrupted hold.
       //   1. Animation status == completed
       //   2. Controller value == 1.0 (guards animateTo(0) which also fires .completed)
       //   3. _completed == false (not already confirmed this cycle)
@@ -79,6 +86,7 @@ class _SoulFireButtonState extends State<SoulFireButton>
       //   6. _confirmationLocked == false (one-shot debounce)
       if (status == AnimationStatus.completed &&
           _holdController.value == 1.0 &&
+          _canInteract &&
           !_completed &&
           _pointerIsDown &&
           !_confirmationLocked &&
@@ -107,11 +115,29 @@ class _SoulFireButtonState extends State<SoulFireButton>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // Pause expensive continuous animations when a modal covers this route
-    // (e.g. Add Entry sheet) — otherwise the painter ticks at 60fps behind
-    // the sheet causing severe lag on slower devices.
-    final isCurrent = ModalRoute.of(context)?.isCurrent ?? true;
-    if (isCurrent && widget.enabled) {
+    _current = ModalRoute.of(context)?.isCurrent ?? true;
+    _reduceMotion = MediaQuery.disableAnimationsOf(context);
+    _syncAnimation();
+  }
+
+  @override
+  void didUpdateWidget(covariant SoulFireButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.styleId != widget.styleId) _cancelHold();
+    _syncAnimation();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _foreground = state == AppLifecycleState.resumed;
+    _syncAnimation();
+  }
+
+  bool get _canInteract => widget.enabled && _current && _foreground;
+
+  void _syncAnimation() {
+    if (!_canInteract && _pointer != null) _cancelHold();
+    if (_canInteract && !_reduceMotion) {
       if (!_breathController.isAnimating) _breathController.repeat(reverse: true);
       if (!_orbitController.isAnimating) _orbitController.repeat();
     } else {
@@ -122,6 +148,7 @@ class _SoulFireButtonState extends State<SoulFireButton>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _holdDelayTimer?.cancel();
     _breathController.dispose();
     _holdController.dispose();
@@ -131,12 +158,13 @@ class _SoulFireButtonState extends State<SoulFireButton>
   }
 
   void _onPointerDown(PointerDownEvent event) {
-    if (!widget.enabled || _completed || _confirmationLocked) return;
+    if (!_canInteract || _completed || _confirmationLocked || _pointer != null) return;
+    _pointer = event.pointer;
     _pointerStart = event.position;
     _pointerIsDown = true;
     _holdDelayTimer?.cancel();
     _holdDelayTimer = Timer(const Duration(milliseconds: 120), () {
-      if (_pointerStart != null && !_completed && _pointerIsDown) {
+      if (_canInteract && _pointerStart != null && !_completed && _pointerIsDown) {
         _holdStartedAt = DateTime.now();
         _holdController.forward(from: 0);
         HapticFeedback.lightImpact();
@@ -145,21 +173,23 @@ class _SoulFireButtonState extends State<SoulFireButton>
   }
 
   void _onPointerMove(PointerMoveEvent event) {
-    if (_pointerStart == null || _completed) return;
+    if (event.pointer != _pointer || _pointerStart == null || _completed) return;
     final distance = (event.position - _pointerStart!).distance;
     if (distance > 10) {
       _cancelHold();
     }
   }
 
-  void _onPointerUp(PointerUpEvent _) {
-    _pointerIsDown = false;
+  void _onPointerUp(PointerEvent event) {
+    if (event.pointer != _pointer) return;
     _cancelHold();
   }
 
   void _cancelHold() {
     _holdDelayTimer?.cancel();
     _holdDelayTimer = null;
+    _pointer = null;
+    _pointerIsDown = false;
     _pointerStart = null;
     _holdStartedAt = null;
     if (_completed) return;
@@ -177,15 +207,25 @@ class _SoulFireButtonState extends State<SoulFireButton>
 
   @override
   Widget build(BuildContext context) {
+    final ethereal = widget.styleId == SoulFireStyleId.etherealOrb;
     return SizedBox(
       width: _size + 60,
       height: _size + 60,
       child: Stack(
         alignment: Alignment.center,
         children: [
-          // The magical orb — only this rebuilds at 60fps
           RepaintBoundary(
-            child: AnimatedBuilder(
+            child: ethereal
+                ? CustomPaint(
+                    size: const Size.square(_size + 60),
+                    painter: EtherealOrbPainter(
+                      breath: _breathController,
+                      orbit: _orbitController,
+                      hold: _holdController,
+                      flash: _reduceMotion ? const AlwaysStoppedAnimation(0) : _flashController,
+                    ),
+                  )
+                : AnimatedBuilder(
               animation: Listenable.merge([
                 _breathController,
                 _holdController,
@@ -208,8 +248,8 @@ class _SoulFireButtonState extends State<SoulFireButton>
             ),
           ),
 
-          // Hold progress ring — only rebuilds when hold changes
-          AnimatedBuilder(
+          // The Ethereal Orb paints its own progress track.
+          if (!ethereal) AnimatedBuilder(
             animation: _holdController,
             builder: (context, _) {
               if (_holdController.value <= 0) return const SizedBox.shrink();
@@ -227,7 +267,7 @@ class _SoulFireButtonState extends State<SoulFireButton>
           ),
 
           // Completion text
-          if (_completed)
+          if (!ethereal && _completed)
             Positioned(
               bottom: 2,
               child: Text(
@@ -247,10 +287,7 @@ class _SoulFireButtonState extends State<SoulFireButton>
               onPointerDown: _onPointerDown,
               onPointerMove: _onPointerMove,
               onPointerUp: _onPointerUp,
-              onPointerCancel: (_) {
-                _pointerIsDown = false;
-                _cancelHold();
-              },
+              onPointerCancel: _onPointerUp,
               child: SizedBox(width: _size, height: _size),
             ),
           ),
@@ -293,7 +330,7 @@ class _OrbPainter extends CustomPainter {
 
     switch (styleId) {
       case SoulFireStyleId.etherealOrb:
-        _paintEtherealOrb(canvas, center, orbRadius, breathScale);
+        return; // Painted directly by EtherealOrbPainter.
       case SoulFireStyleId.goldenPulse:
         _paintGoldenPulse(canvas, center, orbRadius, breathScale);
       case SoulFireStyleId.nebulaHeart:
@@ -314,193 +351,6 @@ class _OrbPainter extends CustomPainter {
         _paintPhantomPulse(canvas, center, orbRadius, breathScale);
     }
 
-  }
-
-  // ═══════════════════════════════════════════════════════
-  // 1. ETHEREAL ORB (Free) — Mystical violet flame wreath
-  //    Curving flame tendrils wrap AROUND the orb surface.
-  //    Organic, sinusoidal paths — not straight rays.
-  //    Colors: deep violet, magenta, pale lilac core.
-  // ═══════════════════════════════════════════════════════
-  void _paintEtherealOrb(
-      Canvas canvas, Offset center, double r, double bs) {
-    const violet = Color(0xFF7B2FBE);
-    const magenta = Color(0xFFFF44CC);
-    const lilac = Color(0xFFE6D0FF);
-    const deepViolet = Color(0xFF1A0030);
-
-    // Soft violet halo
-    canvas.drawCircle(
-      center, r * 1.7 * bs,
-      Paint()
-        ..shader = RadialGradient(colors: [
-          _lerpHold(violet, _amber).withValues(alpha: 0.07 + hold * 0.12),
-          _lerpHold(magenta, _gold).withValues(alpha: 0.03),
-          Colors.transparent,
-        ], stops: const [0.0, 0.5, 1.0])
-            .createShader(Rect.fromCircle(center: center, radius: r * 1.7)),
-    );
-
-    // Main body — dark violet sphere
-    canvas.drawCircle(
-      center, r * bs,
-      Paint()
-        ..shader = RadialGradient(colors: [
-          _lerpHold(deepViolet, const Color(0xFF0A0500)),
-          _lerpHold(const Color(0xFF2A0050), const Color(0xFF1A0800)),
-          _lerpHold(violet, _amber),
-        ], stops: const [0.0, 0.55, 1.0])
-            .createShader(Rect.fromCircle(center: center, radius: r)),
-    );
-
-    // CURVING FLAME TENDRILS — wrap around the orb using sine waves
-    final fRng = Random(66);
-    for (int i = 0; i < 10; i++) {
-      final baseAngle = (i / 10) * 2 * pi + orbit * 2 * pi * 0.12;
-      final flameColor = i.isEven
-          ? _lerpHold(magenta, _gold)
-          : _lerpHold(violet, _amber);
-      final alpha = (0.08 + fRng.nextDouble() * 0.12 + hold * 0.18).clamp(0.0, 1.0);
-      final arcLen = 0.8 + fRng.nextDouble() * 1.2 + hold * 0.6;
-      final dist = r * (0.85 + fRng.nextDouble() * 0.15 + hold * 0.08) * bs;
-
-      final path = Path();
-      const steps = 20;
-      for (int j = 0; j <= steps; j++) {
-        final t = j / steps;
-        final angle = baseAngle + t * arcLen;
-        final wave = sin(t * pi * 3 + orbit * 6) * r * (0.06 + hold * 0.04);
-        final d = dist + wave + fRng.nextDouble() * r * 0.02;
-        final pt = center + Offset(cos(angle) * d, sin(angle) * d);
-        if (j == 0) {
-          path.moveTo(pt.dx, pt.dy);
-        } else {
-          path.lineTo(pt.dx, pt.dy);
-        }
-      }
-      canvas.drawPath(
-        path,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.0 + fRng.nextDouble() * 3.0 + hold * 2.5
-          ..color = flameColor.withValues(alpha: alpha)
-          ..strokeCap = StrokeCap.round
-          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2),
-      );
-    }
-
-    // Inner flame wisps — smaller, faster, tighter curves inside
-    for (int i = 0; i < 6; i++) {
-      final baseAngle = (i / 6) * 2 * pi + orbit * 2 * pi * 0.3;
-      final d = r * (0.4 + fRng.nextDouble() * 0.3) * bs;
-      final alpha = (0.05 + fRng.nextDouble() * 0.08 + hold * 0.12).clamp(0.0, 1.0);
-      final path = Path();
-      const steps = 14;
-      for (int j = 0; j <= steps; j++) {
-        final t = j / steps;
-        final angle = baseAngle + t * 1.5;
-        final wave = sin(t * pi * 4 + orbit * 8) * r * 0.05;
-        final pt = center + Offset(cos(angle) * (d + wave), sin(angle) * (d + wave));
-        if (j == 0) {
-          path.moveTo(pt.dx, pt.dy);
-        } else {
-          path.lineTo(pt.dx, pt.dy);
-        }
-      }
-      canvas.drawPath(
-        path,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1.5 + hold * 1.5
-          ..color = _lerpHold(lilac, _warmWhite).withValues(alpha: alpha)
-          ..strokeCap = StrokeCap.round,
-      );
-    }
-
-    // Lilac core glow
-    final coreR = r * (0.18 + breath * 0.05 + hold * 0.25);
-    canvas.drawCircle(
-      center, coreR,
-      Paint()
-        ..shader = RadialGradient(colors: [
-          _lerpHold(lilac, _warmWhite).withValues(alpha: 0.85),
-          _lerpHold(violet, _amber).withValues(alpha: 0.3),
-          Colors.transparent,
-        ], stops: const [0.0, 0.4, 1.0])
-            .createShader(Rect.fromCircle(center: center, radius: coreR)),
-    );
-
-    // Specular highlight — top-left for 3D depth
-    final specR1 = r * 0.30;
-    final specC1 = center + Offset(-r * 0.18, -r * 0.22);
-    canvas.drawCircle(
-      specC1, specR1,
-      Paint()
-        ..shader = RadialGradient(colors: [
-          Colors.white.withValues(alpha: 0.10 + hold * 0.06),
-          Colors.transparent,
-        ]).createShader(Rect.fromCircle(center: specC1, radius: specR1)),
-    );
-
-    // SPIRIT VAPOR TRAILS — curling smoke paths spiral outward on hold
-    if (hold > 0.05) {
-      for (int i = 0; i < 8; i++) {
-        final trailAngle = (i / 8) * 2 * pi + orbit * pi * 0.4;
-        final trailColor = i.isEven ? _lerpHold(magenta, _gold) : _lerpHold(violet, _amber);
-        final trailAlpha = (hold * 0.35 * (1 - i * 0.04)).clamp(0.0, 1.0);
-        final path = Path();
-        const steps = 18;
-        for (int j = 0; j <= steps; j++) {
-          final t = j / steps;
-          // Spiral outward with curling motion
-          final spiralR = r * (0.95 + t * 0.7 * hold) * bs;
-          final curl = sin(t * pi * 3 + orbit * 5 + i * 0.8) * r * 0.12 * t;
-          final a = trailAngle + t * 1.8 * hold;
-          final pt = center + Offset(
-            cos(a) * spiralR + cos(a + pi / 2) * curl,
-            sin(a) * spiralR + sin(a + pi / 2) * curl,
-          );
-          if (j == 0) { path.moveTo(pt.dx, pt.dy); } else { path.lineTo(pt.dx, pt.dy); }
-        }
-        canvas.drawPath(path, Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.5 * (1 - hold * 0.3) + hold * 1.5
-          ..color = trailColor.withValues(alpha: trailAlpha)
-          ..strokeCap = StrokeCap.round);
-      }
-    }
-
-    // VIOLET MIST NOVA — expanding ethereal fog on completion
-    if (flash > 0) {
-      final mistR = r * (1.0 + flash * 1.6) * bs;
-      // Soft wide mist
-      canvas.drawCircle(center, mistR, Paint()
-        ..shader = RadialGradient(colors: [
-          _lerpHold(lilac, _warmWhite).withValues(alpha: (1 - flash) * 0.45),
-          _lerpHold(violet, _amber).withValues(alpha: (1 - flash) * 0.20),
-          Colors.transparent,
-        ], stops: const [0.0, 0.5, 1.0])
-            .createShader(Rect.fromCircle(center: center, radius: mistR)));
-      // Inner wisps radiating outward within the mist
-      for (int i = 0; i < 6; i++) {
-        final wA = (i / 6) * 2 * pi + flash * 0.5;
-        final wStart = center + Offset(cos(wA) * r * 0.4, sin(wA) * r * 0.4);
-        final wEnd = center + Offset(cos(wA) * mistR * 0.8, sin(wA) * mistR * 0.8);
-        canvas.drawLine(wStart, wEnd, Paint()
-          ..color = _lerpHold(lilac, _warmWhite).withValues(alpha: (1 - flash) * 0.25)
-          ..strokeWidth = 3.0 * (1 - flash)
-          ..strokeCap = StrokeCap.round);
-      }
-    }
-
-    // Pulsing violet rim
-    canvas.drawCircle(
-      center, r * bs,
-      Paint()
-        ..style = PaintingStyle.stroke
-        ..strokeWidth = 1.5 + hold * 2.0 + breath * 0.5
-        ..color = _lerpHold(magenta, _gold).withValues(alpha: 0.12 + hold * 0.25 + breath * 0.05),
-    );
   }
 
   // ═══════════════════════════════════════════════════════

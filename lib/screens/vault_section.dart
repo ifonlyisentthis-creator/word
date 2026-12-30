@@ -213,13 +213,8 @@ class _VaultSectionView extends StatelessWidget {
         .where((entry) => entry.status == VaultStatus.sent)
         .toList();
 
-    // Total slot count includes active + sent (in grace) — they occupy vault slots.
-    // Used for capacity checks (Add Entry button), not for display.
-    final totalActiveCount = controller.entries
-        .where((entry) =>
-            entry.status == VaultStatus.active ||
-            entry.status == VaultStatus.sent)
-        .length;
+    // All three types share plan capacity, including entries in flight.
+    final totalActiveCount = controller.entries.length;
 
     final maxEntries = VaultController.maxEntriesFor(isPro: isPro, isLifetime: isLifetime);
 

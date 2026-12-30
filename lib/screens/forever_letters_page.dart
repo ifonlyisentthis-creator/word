@@ -71,9 +71,7 @@ class _ForeverLettersPageState extends State<ForeverLettersPage> {
           return aDay.compareTo(bDay);
         });
 
-  int get _totalActiveEntries =>
-      _controller.entries.where((e) =>
-        e.status == VaultStatus.active || e.status == VaultStatus.sent).length;
+  int get _occupiedSlots => _controller.entries.length;
 
   @override
   Widget build(BuildContext context) {
@@ -84,7 +82,7 @@ class _ForeverLettersPageState extends State<ForeverLettersPage> {
     final maxEntries =
         VaultController.maxEntriesFor(isPro: isPro, isLifetime: isLifetime);
     final recurring = _recurringEntries;
-    final atLimit = _totalActiveEntries >= maxEntries;
+    final atLimit = _occupiedSlots >= maxEntries;
 
     return Scaffold(
       appBar: AppBar(
@@ -214,7 +212,7 @@ class _ForeverLettersPageState extends State<ForeverLettersPage> {
               Expanded(
                 child: Text(
                   '${recurring.length} forever letter${recurring.length == 1 ? '' : 's'} \u00b7 '
-                  '$_totalActiveEntries / $maxEntries total slots used',
+                  '$_occupiedSlots / $maxEntries total slots used',
                   style: theme.textTheme.bodySmall
                       ?.copyWith(color: Colors.white54),
                 ),

@@ -1,5 +1,11 @@
 # Afterword 1.1.8+21 release report
 
+## Follow-up changes pending deployment
+
+Run [migration 85](../supabase/sql_85_independent_forever_letters.sql) after 84 to allow Guardian Vault and Time Capsule switches with only Forever Letters. The migration updates functions and triggers without rewriting existing messages. Standard entries continue to block switching while active, sending or retained. Forever Letters share plan capacity but keep their annual delivery dates and do not affect the Guardian timer. The home screen now separates that shared capacity from standard entry counts and the next scheduled delivery.
+
+The Ethereal Orb now draws a glass flame, moving light ribbons, orbiting sparks and a gold hold transition. A single animation painter drives the Home view and the customization thumbnail. Idle movement respects reduced motion. Leaving the app or disabling the button interrupts a hold.
+
 ## Production changes on 30 December 2026
 
 The release moves from 1.1.7+20 to 1.1.8+21. [Migration 84](../supabase/sql_84_delivery_safety.sql) is applied to the linked AfterWord production project. Skip the migration step for this project. The updated mobile app, web assets, Edge Functions and delivery worker still require deployment. No live messages were sent as part of the tests.
@@ -72,13 +78,13 @@ Follow the [release checklist](release_checklist.md). Preserve the existing SERV
 | Local check | Result | Coverage boundary |
 | --- | --- | --- |
 | Dart analysis of lib and test | No issues | SDK provided by the local Flutter installation |
-| Flutter tests | 76 passed | Compiled all four test files and ran them directly with Flutter's engine tester because the usual runner could not open its local socket |
+| Flutter tests | 80 passed | Compiled all five test files and ran them directly with Flutter's engine tester because the usual runner could not open its local socket |
 | Python unit and scenario tests | 99 passed | Python 3.10, cached cryptography 49 and requests 2.32.5, simulated external services and optional client stubs |
 | Web and Edge Functions | 4 passed | Node with real Web Crypto, simulated network responses and a minimal viewer DOM |
 | PostgreSQL integration | 1 passed | PGlite in memory, representative pre-upgrade tables, selected existing triggers and policies, migration applied twice, role and lifecycle assertions |
 | Build and static checks | Passed | Offline npm ci, static web build, JavaScript syntax checks, Ruff on the worker and safety tests, git diff whitespace check |
 
-All 180 automated tests passed. The PostgreSQL test exercises permissions, signing key changes, mode switches, stale revisions, competing claims, expiry, downgrades, destruction, account cleanup and admin authorization. It covers the legacy cron entry point and production audio trigger name. The competing claims ran in sequence in one database session. The test does not establish lock behavior under concurrent production connections.
+All 184 automated tests passed across the release and follow-up checks. The PostgreSQL test exercises permissions, signing key changes, mode switches, stale revisions, competing claims, expiry, downgrades, destruction, account cleanup and admin authorization. It covers the legacy cron entry point and production audio trigger name. The competing claims ran in sequence in one database session. The test does not establish lock behavior under concurrent production connections.
 
 ### Capacity result
 

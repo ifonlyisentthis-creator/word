@@ -19,7 +19,7 @@ enum AppThemeId {
 
 /// All available Soul Fire button styles.
 enum SoulFireStyleId {
-  etherealOrb,    // Free: purple/cyan energy sphere (current)
+  etherealOrb,    // Free: aurora glass and starlight
   goldenPulse,    // Free: warm gold/amber pulsing energy sphere
   nebulaHeart,    // Free: soft pink-purple nebula cloud orb
   voidPortal,     // Pro: dark void portal with cyan/purple swirling smoke
@@ -156,7 +156,7 @@ extension SoulFireStyleIdX on SoulFireStyleId {
   Color get primaryColor {
     switch (this) {
       case SoulFireStyleId.etherealOrb:
-        return const Color(0xFF7B2FBE); // Violet
+        return const Color(0xFFAC8BFF); // Iris
       case SoulFireStyleId.goldenPulse:
         return const Color(0xFFD4A84B); // Warm gold
       case SoulFireStyleId.nebulaHeart:
@@ -182,7 +182,7 @@ extension SoulFireStyleIdX on SoulFireStyleId {
   Color get secondaryColor {
     switch (this) {
       case SoulFireStyleId.etherealOrb:
-        return const Color(0xFFFF44CC); // Magenta
+        return const Color(0xFF79FFF7); // Ice
       case SoulFireStyleId.goldenPulse:
         return const Color(0xFFFF8C00); // Deep amber-orange
       case SoulFireStyleId.nebulaHeart:

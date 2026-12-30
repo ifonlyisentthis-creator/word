@@ -5,6 +5,7 @@ import '../models/app_theme.dart';
 import '../services/profile_service.dart';
 import '../services/theme_provider.dart';
 import '../widgets/ambient_background.dart';
+import '../widgets/ethereal_orb.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 class CustomizationScreen extends StatelessWidget {
@@ -355,52 +356,60 @@ class _SoulFireCard extends StatelessWidget {
           child: Row(
             children: [
               // Orb preview
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  gradient: RadialGradient(
-                    colors: [
-                      (isUnlocked ? pc : pc.withValues(alpha: 0.3)),
-                      (isUnlocked ? sc : sc.withValues(alpha: 0.1))
-                          .withValues(alpha: 0.4),
-                      Colors.black,
-                    ],
-                    stops: const [0.0, 0.5, 1.0],
+              if (styleId == SoulFireStyleId.etherealOrb)
+                const RepaintBoundary(
+                  child: CustomPaint(
+                    size: Size.square(48),
+                    painter: EtherealOrbPainter.preview(),
                   ),
-                  border: Border.all(
-                    color: pc.withValues(alpha: isUnlocked ? 0.3 : 0.10),
+                )
+              else
+                Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    gradient: RadialGradient(
+                      colors: [
+                        (isUnlocked ? pc : pc.withValues(alpha: 0.3)),
+                        (isUnlocked ? sc : sc.withValues(alpha: 0.1))
+                            .withValues(alpha: 0.4),
+                        Colors.black,
+                      ],
+                      stops: const [0.0, 0.5, 1.0],
+                    ),
+                    border: Border.all(
+                      color: pc.withValues(alpha: isUnlocked ? 0.3 : 0.10),
+                    ),
+                    boxShadow: isUnlocked
+                        ? [
+                            BoxShadow(
+                              color: pc.withValues(alpha: 0.25),
+                              blurRadius: 12,
+                              spreadRadius: -2,
+                            ),
+                          ]
+                        : null,
                   ),
-                  boxShadow: isUnlocked
-                      ? [
-                          BoxShadow(
-                            color: pc.withValues(alpha: 0.25),
-                            blurRadius: 12,
-                            spreadRadius: -2,
+                  child: isUnlocked
+                      ? Center(
+                          child: Container(
+                            width: 14,
+                            height: 14,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: Colors.white.withValues(alpha: 0.7),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: pc.withValues(alpha: 0.5),
+                                  blurRadius: 8,
+                                ),
+                              ],
+                            ),
                           ),
-                        ]
+                        )
                       : null,
                 ),
-                child: isUnlocked
-                    ? Center(
-                        child: Container(
-                          width: 14,
-                          height: 14,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: Colors.white.withValues(alpha: 0.7),
-                            boxShadow: [
-                              BoxShadow(
-                                color: pc.withValues(alpha: 0.5),
-                                blurRadius: 8,
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
-                    : null,
-              ),
               const SizedBox(width: 14),
               Expanded(
                 child: Column(

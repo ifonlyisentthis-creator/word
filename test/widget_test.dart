@@ -1,8 +1,57 @@
 import 'package:afterword/models/vault_entry.dart';
+import 'package:afterword/models/vault_overview.dart';
 import 'package:afterword/services/vault_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('Forever Letters occupy shared slots but never arm either mode', () {
+    final overview = VaultOverview.fromRows([
+      for (final status in ['active', 'sending', 'sent'])
+        {
+          'entry_mode': 'recurring',
+          'status': status,
+          'scheduled_at': '2027-03-01T12:00:00Z',
+        },
+    ]);
+    expect(overview.occupied, 3);
+    expect(overview.active, 0);
+    expect(overview.sent, 0);
+    expect(overview.nextAt, isNull);
+    expect(overview.nextCount, 0);
+  });
+
+  test('only standard entries contribute to capsule dates and history', () {
+    final overview = VaultOverview.fromRows([
+      {
+        'entry_mode': 'recurring',
+        'status': 'active',
+        'scheduled_at': '2025-01-01',
+      },
+      {'entry_mode': 'standard', 'status': 'sending'},
+      {'entry_mode': 'standard', 'status': 'sent'},
+      {
+        'entry_mode': 'standard',
+        'status': 'active',
+        'scheduled_at': '2028-01-03T14:00:00',
+      },
+      {
+        'entry_mode': 'standard',
+        'status': 'active',
+        'scheduled_at': '2028-01-03T10:00:00',
+      },
+      {
+        'entry_mode': 'standard',
+        'status': 'active',
+        'scheduled_at': '2028-01-08T09:00:00',
+      },
+    ]);
+    expect(overview.occupied, 6);
+    expect(overview.active, 3);
+    expect(overview.sent, 1);
+    expect(overview.nextAt, DateTime(2028, 1, 3, 10));
+    expect(overview.nextCount, 2);
+  });
+
   test(
     'February 29 deliveries use February 28 without drifting in leap years',
     () {

@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/profile.dart';
+import '../models/vault_overview.dart';
 
 import 'account_service.dart';
 
@@ -55,12 +56,8 @@ class HomeController extends ChangeNotifier {
 
   DateTime? _graceEndDate;
 
-  bool _hasVaultEntries = false;
-  int _vaultEntryCount = 0;
-  DateTime? _nextScheduledAt;
-  DateTime? _nextScheduledCreatedAt;
-  int _nextScheduledCount = 0;
-  int _sentEntryCount = 0;
+  VaultOverview _overview = const VaultOverview();
+  int _overviewRequest = 0;
 
   Profile? get profile => _profile;
 
@@ -92,15 +89,13 @@ class HomeController extends ChangeNotifier {
       _graceEndDate != null &&
       DateTime.now().isAfter(_graceEndDate!);
 
-  bool get hasVaultEntries => _hasVaultEntries;
-  int get vaultEntryCount => _vaultEntryCount;
-  /// Total entries occupying slots: active + sent (in grace period).
-  /// Matches the server-side RLS count so the UI stays consistent.
-  int get totalSlotCount => _vaultEntryCount + _sentEntryCount;
-  DateTime? get nextScheduledAt => _nextScheduledAt;
-  DateTime? get nextScheduledCreatedAt => _nextScheduledCreatedAt;
-  int get nextScheduledCount => _nextScheduledCount;
-  int get sentEntryCount => _sentEntryCount;
+  bool get hasVaultEntries => _overview.active > 0;
+  int get vaultEntryCount => _overview.active;
+  int get totalSlotCount => _overview.occupied;
+  DateTime? get nextScheduledAt => _overview.nextAt;
+  DateTime? get nextScheduledCreatedAt => _overview.nextCreatedAt;
+  int get nextScheduledCount => _overview.nextCount;
+  int get sentEntryCount => _overview.sent;
 
   bool get isScheduledMode => _profile?.isScheduledMode ?? _themeProvider.isScheduledMode;
   String get appMode => _profile?.appMode ?? _themeProvider.appMode;
@@ -447,7 +442,7 @@ class HomeController extends ChangeNotifier {
     // Skip the DB write and show "Vault Secure" instead of
     // "Signal Verified" so the user isn't misled into thinking a
     // real reset occurred.
-    if (!_hasVaultEntries) {
+    if (!hasVaultEntries) {
       return CheckInResult.cooldown;
     }
 
@@ -521,21 +516,30 @@ class HomeController extends ChangeNotifier {
   }
 
   Future<String?> switchAppMode(String mode) async {
-    if (_user == null) return 'Not signed in.';
+    final user = _user;
+    if (user == null || Supabase.instance.client.auth.currentUser?.id != user.id) {
+      return 'Please sign in again.';
+    }
+    if (_isLoading || mode == appMode) return null;
     _setLoading(true);
     try {
-      _profile = await _profileService.updateAppMode(mode)
-          .timeout(_networkTimeout);
-      if (_isDisposed) return null;
-      _setProtocolState(_profile!);
-      _themeProvider.syncFromProfile(_profile!);
+      final updated = await _profileService.updateAppMode(mode).timeout(_networkTimeout);
+      if (_isDisposed || user.id != _user?.id || updated.id != user.id) return null;
+      if (updated.appMode != mode) return 'Mode did not change. Please try again.';
+      _profile = updated;
+      _setProtocolState(updated);
+      _themeProvider.syncFromProfile(updated);
       _errorMessage = null;
-      notifyListeners();
+      // The server confirmed no standard entries remain. Refresh shared slots
+      // separately, without showing the previous mode's dates or counts.
+      _overview = VaultOverview(occupied: _overview.occupied);
+      _fetchVaultEntryStatus().then((_) => notifyListeners());
       return null;
     } catch (e) {
-      final msg = e.toString();
-      if (msg.contains('cannot switch mode')) {
-        return 'Delete all vaults and wait for grace periods to end before switching modes.';
+      final msg = e.toString().toLowerCase();
+      if (msg.contains('cannot switch mode') || msg.contains('cannot change mode')) {
+        return 'Your current vault still has entries or a delivery in progress. '
+            'Wait for delivered entries to leave grace. Forever Letters can stay.';
       }
       return 'Unable to switch mode. Please try again.';
     } finally {
@@ -544,90 +548,33 @@ class HomeController extends ChangeNotifier {
   }
 
   Future<void> _fetchVaultEntryStatus() async {
-    if (_user == null) return;
-
-    // Run both queries in parallel with individual timeouts
-    final activeQuery = Supabase.instance.client
-        .from('vault_entries')
-        .select('id, scheduled_at, created_at, entry_mode')
-        .eq('user_id', _user!.id)
-        .eq('status', 'active')
-        .timeout(_networkTimeout);
-
-    final sentQuery = Supabase.instance.client
-        .from('vault_entries')
-        .select('id')
-        .eq('user_id', _user!.id)
-        .eq('status', 'sent')
-        .timeout(_networkTimeout);
-
-    final results = await Future.wait([
-      activeQuery.then<Object?>((v) => v).catchError((_) => null),
-      sentQuery.then<Object?>((v) => v).catchError((_) => null),
-    ]);
-
-    // Active entries
-    final activeRows = results[0];
-    if (activeRows != null) {
-      final list = activeRows as List;
-      _vaultEntryCount = list.length;
-      // hasVaultEntries excludes recurring — guardian timer only cares about
-      // standard/scheduled entries.  A user with only Forever Letters should
-      // not see timer warnings or need to check in.
-      _hasVaultEntries = list.any(
-        (row) => (row['entry_mode'] ?? 'standard') != 'recurring',
-      );
-
-      DateTime? earliest;
-      DateTime? earliestCreated;
-      int earliestCount = 0;
-      for (final row in list) {
-        // Skip recurring entries for next-scheduled calculation — their
-        // scheduled_at is a recurring month/day, not a one-time delivery date.
-        if ((row['entry_mode'] ?? 'standard') == 'recurring') continue;
-        final raw = row['scheduled_at'];
-        if (raw != null) {
-          final dt = DateTime.tryParse(raw as String);
-          if (dt != null) {
-            final dtDay = DateTime(dt.year, dt.month, dt.day);
-            if (earliest == null || dtDay.isBefore(DateTime(earliest.year, earliest.month, earliest.day))) {
-              earliest = dt;
-              earliestCount = 1;
-              final cRaw = row['created_at'];
-              earliestCreated = cRaw != null ? DateTime.tryParse(cRaw as String) : null;
-            } else if (dtDay == DateTime(earliest.year, earliest.month, earliest.day)) {
-              earliestCount++;
-            }
-          }
-        }
-      }
-      _nextScheduledAt = earliest;
-      _nextScheduledCreatedAt = earliestCreated;
-      _nextScheduledCount = earliestCount;
-
-      if (kDebugMode) {
-        debugPrint(
-          '[NOTIF] Vault entries: $_vaultEntryCount, hasEntries=$_hasVaultEntries',
-        );
-      }
-    }
-
-    // Sent entries
-    final sentRows = results[1];
-    if (sentRows != null) {
-      _sentEntryCount = (sentRows as List).length;
+    final user = _user;
+    if (user == null || _isDisposed) return;
+    final request = ++_overviewRequest;
+    try {
+      // A single snapshot avoids counting an entry twice while it is sent.
+      final rows = await Supabase.instance.client
+          .from('vault_entries')
+          .select('status, scheduled_at, created_at, entry_mode')
+          .eq('user_id', user.id)
+          .inFilter('status', ['active', 'sending', 'sent'])
+          .timeout(_networkTimeout);
+      if (_isDisposed || _user?.id != user.id || request != _overviewRequest) return;
+      _overview = VaultOverview.fromRows(rows);
+    } catch (_) {
+      // Retain the last complete snapshot during a network interruption.
     }
   }
 
   Future<void> refreshVaultStatus() async {
-    final hadEntries = _hasVaultEntries;
+    final hadEntries = hasVaultEntries;
     await _fetchVaultEntryStatus();
     notifyListeners();
     // If vault status changed, reschedule (or cancel) notifications
-    if (_hasVaultEntries != hadEntries) {
+    if (hasVaultEntries != hadEntries) {
       // Vault went empty→non-empty: server trigger resets last_check_in.
       // Re-fetch profile so timer UI shows the fresh start.
-      if (_hasVaultEntries && !hadEntries) {
+      if (hasVaultEntries && !hadEntries) {
         await refreshProfile();
       }
     }

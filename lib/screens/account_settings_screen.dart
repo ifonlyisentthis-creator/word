@@ -251,7 +251,7 @@ class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
                             ),
                             const SizedBox(height: 8),
                             Text(
-                              'Switch between operating modes. All active entries must be cleared first.',
+                              'Switch when your current vault is empty and its grace period has ended. Forever Letters keep their own schedule and never block a switch.',
                               style: theme.textTheme.bodySmall
                                   ?.copyWith(color: Colors.white60),
                             ),
@@ -263,7 +263,7 @@ class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
                                 Expanded(
                                   child: _ModeOption(
                                     label: 'Guardian Vault',
-                                    description: 'Check-in timer protects all entries.',
+                                    description: 'Check in to keep your vault locked.',
                                     icon: Icons.shield_outlined,
                                     isSelected: controller.appMode == 'vault',
                                     onTap: () => _switchMode(context, controller, 'vault'),
@@ -426,7 +426,7 @@ class _AccountSettingsScreenState extends State<AccountSettingsScreen> {
   }
 
   Future<void> _switchMode(BuildContext context, HomeController controller, String mode) async {
-    if (controller.appMode == mode) return;
+    if (controller.appMode == mode || controller.isLoading) return;
     final error = await controller.switchAppMode(mode);
     if (error != null && context.mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
