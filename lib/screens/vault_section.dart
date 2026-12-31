@@ -1296,7 +1296,9 @@ class _VaultEntrySheetState extends State<VaultEntrySheet> {
         _titleController.text.isNotEmpty || _recipientController.text.isNotEmpty ||
         _bodyController.text.isNotEmpty || _scheduledAt != null ||
         _actionType != VaultActionType.send || _dataType != VaultDataType.text ||
-        _isZeroKnowledge) return;
+        _isZeroKnowledge) {
+      return;
+    }
     _titleController.text = (draft['title'] as String?) ?? '';
     _recipientController.text = (draft['recipient'] as String?) ?? '';
     _bodyController.text = (draft['body'] as String?) ?? '';

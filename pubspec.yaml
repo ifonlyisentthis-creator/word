@@ -117,6 +117,7 @@ dependencies:
 
 
 dev_dependencies:
+  image: ^4.9.1
 
   flutter_test:
 

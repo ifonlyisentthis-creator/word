@@ -360,7 +360,9 @@ class HomeController extends ChangeNotifier {
 
   Future<void> updateTimerDays(int timerDays) async {
     if (_user == null || _isInGracePeriod || isScheduledMode ||
-        _isLoading || _isDisposed || deliveryInProgress) return;
+        _isLoading || _isDisposed || deliveryInProgress) {
+      return;
+    }
 
     final currentUser = Supabase.instance.client.auth.currentUser;
 

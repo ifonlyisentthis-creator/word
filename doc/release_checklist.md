@@ -21,7 +21,7 @@ python -m pip install -r automation/requirements.txt
 python -m pip check
 python -m unittest discover automation/tests -v
 python -m pip install pip-audit==2.10.1
-python -m pip_audit -r automation/requirements.txt -r automation/requirements-artwork.txt
+python -m pip_audit -r automation/requirements.txt
 npm ci --prefix automation --ignore-scripts
 npm audit --prefix automation --audit-level=high
 node --experimental-strip-types --test automation/database.test.mjs test/web/flows.test.mjs

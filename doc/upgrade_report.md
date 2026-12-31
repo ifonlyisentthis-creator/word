@@ -76,7 +76,7 @@ Follow the [release checklist](release_checklist.md). Preserve the existing SERV
 ### Dependencies and CI
 
 - The offline Dart solver changed 32 dependencies, including Firebase, Supabase, authentication, storage, messaging, platform bindings and test packages. Removed the obsolete jwt_decode and retry resolutions. Three newer versions remained outside the resolved constraints. The lockfile retains dart_jsonwebtoken 3.1.1, dbus 0.7.13 and pointycastle 3.9.1. No forced overrides were added.
-- Pin the worker to supabase 2.34.3, cryptography 51.0.1, requests 2.34.2 and google-auth 2.63.7. Separate Pillow 13.0.0 for artwork generation. Lock the dashboard library at @supabase/supabase-js 2.120.1 and the test database at @electric-sql/pglite 0.6.3.
+- Pin the worker to supabase 2.34.3, cryptography 51.0.1, requests 2.34.2 and google-auth 2.63.7. Both splash generators use the existing Dart image 4.9.1 library. The Python entry points no longer need Pillow, which had an unpatched advisory (CVE-2026-137940). Lock the dashboard library at @supabase/supabase-js 2.120.1 and the test database at @electric-sql/pglite 0.6.3.
 - Update workflow actions and permissions, avoid retaining checkout credentials in read-only jobs, and add weekly dependency checks across Pub, Gradle, Python, npm and Actions. CI enforces the Flutter lockfile, builds an Android debug APK, runs Python and Node tests, validates dependency consistency, builds the static site and checks Python and npm advisories. Ignore generated caches, environment files and local package directories.
 
 ## Verification

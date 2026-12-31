@@ -4,7 +4,9 @@ GitHub Actions schedules the worker every 15 minutes in UTC. Each invocation can
 
 ## Configuration
 
-Install Python 3.12 and run `python -m pip install -r automation/requirements.txt` from the repository root. The separate artwork requirements are only for asset generation.
+Install Python 3.12 and run `python -m pip install -r automation/requirements.txt` from the repository root.
+
+The optional splash tools use the Flutter project's Dart SDK and locked `image` package. Run `flutter pub get --enforce-lockfile` first. Both `python automation/generate_splash.py` (shield) and `python automation/generate_splash_v2.py` (ring) write `assets/splash_icon.png` by default. Pass a different output path to preview a design without replacing the checked-in asset.
 
 | Setting | Use |
 | --- | --- |

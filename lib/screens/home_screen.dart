@@ -313,7 +313,9 @@ class _HomeViewState extends State<_HomeView> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     _boundaryCheck = Timer.periodic(const Duration(minutes: 1), (_) {
       if (!mounted || ModalRoute.of(context)?.isCurrent != true ||
-          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+          WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+        return;
+      }
       final hc = context.read<HomeController>();
       final now = DateTime.now();
       final wait = _lastBoundaryRefresh;
