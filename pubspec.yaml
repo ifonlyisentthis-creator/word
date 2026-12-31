@@ -81,7 +81,7 @@ dependencies:
 
   intl: ^0.20.3
 
-  uuid: ^4.6.0
+  uuid: ^4.7.0
 
   crypto: ^3.0.8
 
